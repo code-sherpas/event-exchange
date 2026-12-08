@@ -1,7 +1,14 @@
 import { ResultAsync, okAsync } from 'neverthrow';
-import type { Clock, FailureReporter, IdGenerator, LeaseStore, StoreFailure } from './ports.js';
+import type {
+  Clock,
+  FailureReporter,
+  IdGenerator,
+  LeaseGuard,
+  LeaseStore,
+  StoreFailure,
+} from './ports.js';
 import { LONG_FAILURE_MS } from './subscriptions.js';
-import { randomIds, systemClock } from './defaults.js';
+import { noLeaseRequired, randomIds, systemClock } from './defaults.js';
 
 /**
  * The runner delivers (in a publisher) and processes (in a subscriber) inside the
@@ -9,7 +16,7 @@ import { randomIds, systemClock } from './defaults.js';
  * so an application with several instances never delivers or processes twice at once.
  */
 
-export type RunnerStep = () => ResultAsync<unknown, StoreFailure>;
+export type RunnerStep = (lease: LeaseGuard) => ResultAsync<unknown, StoreFailure>;
 
 export interface PeriodicJob {
   /** Unique within the application: the database remembers when it last ran. */
@@ -57,9 +64,12 @@ export function createRunner(config: RunnerConfig): Runner {
   let failingSince: Date | undefined;
   let longFailureReported = false;
 
-  function runSequentially(steps: readonly RunnerStep[]): ResultAsync<void, StoreFailure> {
+  function runSequentially(
+    steps: readonly RunnerStep[],
+    lease: LeaseGuard,
+  ): ResultAsync<void, StoreFailure> {
     return steps.reduce<ResultAsync<void, StoreFailure>>(
-      (previous, step) => previous.andThen(() => step().map(() => undefined)),
+      (previous, step) => previous.andThen(() => step(lease).map(() => undefined)),
       okAsync(undefined),
     );
   }
@@ -75,10 +85,32 @@ export function createRunner(config: RunnerConfig): Runner {
               now,
               new Date(now.getTime() - job.everyMs),
             )
-            .andThen((claimed) => (claimed ? job.run().map(() => undefined) : okAsync(undefined))),
+            .andThen((claimed) =>
+              claimed ? job.run(noLeaseRequired).map(() => undefined) : okAsync(undefined),
+            ),
         ),
       okAsync(undefined),
     );
+  }
+
+  /**
+   * The lease of this pass: renewed when a third of it has gone by, so a pass that lasts
+   * longer than the lease keeps it while it works, and stops the moment it has lost it.
+   */
+  function leaseGuard(acquiredAt: Date): LeaseGuard {
+    let renewedAt = acquiredAt;
+    return {
+      stillHeld() {
+        const now = clock.now();
+        if (now.getTime() - renewedAt.getTime() < leaseMs / 3) return okAsync(true);
+        return config.leases
+          .acquire(leaseName, holder, new Date(now.getTime() + leaseMs), now)
+          .map((held) => {
+            if (held) renewedAt = now;
+            return held;
+          });
+      },
+    };
   }
 
   function tick(): ResultAsync<boolean, StoreFailure> {
@@ -87,7 +119,7 @@ export function createRunner(config: RunnerConfig): Runner {
       .acquire(leaseName, holder, new Date(now.getTime() + leaseMs), now)
       .andThen((held) =>
         held
-          ? runSequentially(config.steps)
+          ? runSequentially(config.steps, leaseGuard(now))
               .andThen(runPeriodicJobs)
               .map(() => true)
           : okAsync(false),

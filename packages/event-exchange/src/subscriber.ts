@@ -1,11 +1,12 @@
 import { Result, ResultAsync, err, errAsync, ok, okAsync } from 'neverthrow';
-import { parseEnvelope, type LoggedEvent } from './events.js';
+import { MAX_BATCH_SIZE, parseEnvelope, type LoggedEvent } from './events.js';
 import { isApplicationName, isEventTypeName } from './names.js';
 import type {
   CallFailure,
   Clock,
   FailureReporter,
   InboxSummary,
+  LeaseGuard,
   PublisherClient,
   StoreFailure,
   SubscriberStore,
@@ -23,7 +24,7 @@ import {
   type SubscriberSubscription,
 } from './subscriptions.js';
 import { continueTrace } from './trace.js';
-import { systemClock } from './defaults.js';
+import { noLeaseRequired, systemClock } from './defaults.js';
 import type { ConfigurationError } from './publisher.js';
 
 /** What a handler receives: the state of one aggregate, from an event or from the initial copy. */
@@ -131,7 +132,7 @@ export interface Subscriber {
    * One pass over the declared subscriptions that are not yet confirmed: subscribe, take
    * the initial copy when it is new, activate. The runner calls it until all are confirmed.
    */
-  ensureSubscribed(): ResultAsync<void, StoreFailure>;
+  ensureSubscribed(lease?: LeaseGuard): ResultAsync<void, StoreFailure>;
   subscribingStates(): ReadonlyMap<string, SubscribingState>;
   /** A delivery, from `caller`. */
   receive(
@@ -139,7 +140,7 @@ export interface Subscriber {
     body: unknown,
   ): ResultAsync<Result<{ readonly acceptedUpTo: number }, ReceiveRefusal>, StoreFailure>;
   /** One pass of processing every inbox that is due. The runner calls it. */
-  processPending(): ResultAsync<void, StoreFailure>;
+  processPending(lease?: LeaseGuard): ResultAsync<void, StoreFailure>;
   /** Called after each accepted delivery, so the runner of this instance wakes up. */
   onReceived(listener: () => void): void;
 
@@ -151,7 +152,6 @@ export interface Subscriber {
 }
 
 const DEFAULT_DUMP_PAGE_SIZE = 100;
-const MAX_BATCH = 100;
 /** Events processed from one inbox in one pass. */
 const MAX_EVENTS_PER_PASS = 200;
 
@@ -167,7 +167,9 @@ type SubscribingFailure =
   | SchemaViolation
   | HandlerFailure
   | { readonly kind: 'unexpected'; readonly reason: string }
-  | { readonly kind: 'invalid-dump-item'; readonly problem: string };
+  | { readonly kind: 'invalid-dump-item'; readonly problem: string }
+  /** Another instance took the runner's lease mid-way: it carries on, nothing failed. */
+  | { readonly kind: 'lease-lost' };
 
 function validateConfiguration<T>(config: SubscriberConfig<T>): Result<void, ConfigurationError> {
   const problems: string[] = [];
@@ -213,6 +215,8 @@ function describe(failure: SubscribingFailure | ProcessingFailure): string {
       return failure.reason;
     case 'invalid-dump-item':
       return failure.problem;
+    case 'lease-lost':
+      return 'another instance took over';
   }
 }
 
@@ -331,14 +335,26 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
     subscriptionId: string,
     declared: SubscribedEventType<Transaction>,
     cursor: string | null,
+    lease: LeaseGuard,
   ): ResultAsync<void, SubscribingFailure> {
-    return publisherClient
-      .dumpPage(publisher, { subscriptionId, type: declared.type, cursor, limit: dumpPageSize })
+    return lease
+      .stillHeld()
+      .andThen((held) =>
+        held ? okAsync(undefined) : errAsync<void, SubscribingFailure>({ kind: 'lease-lost' }),
+      )
+      .andThen(() =>
+        publisherClient.dumpPage(publisher, {
+          subscriptionId,
+          type: declared.type,
+          cursor,
+          limit: dumpPageSize,
+        }),
+      )
       .andThen((page) =>
         applyDumpPage(publisher, declared, page.items).andThen(() =>
           page.nextCursor === null
             ? okAsync(undefined)
-            : dumpType(publisher, subscriptionId, declared, page.nextCursor),
+            : dumpType(publisher, subscriptionId, declared, page.nextCursor, lease),
         ),
       );
   }
@@ -347,11 +363,14 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
   function takeInitialCopy(
     declaration: SubscriptionDeclaration<Transaction>,
     subscriptionId: string,
+    lease: LeaseGuard,
   ): ResultAsync<void, SubscribingFailure> {
     return declaration.eventTypes
       .reduce<ResultAsync<void, SubscribingFailure>>(
         (previous, declared) =>
-          previous.andThen(() => dumpType(declaration.publisher, subscriptionId, declared, null)),
+          previous.andThen(() =>
+            dumpType(declaration.publisher, subscriptionId, declared, null, lease),
+          ),
         okAsync(undefined),
       )
       .andThen(() => publisherClient.activate(declaration.publisher, subscriptionId));
@@ -362,6 +381,7 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
 
   function subscribeOnce(
     declaration: SubscriptionDeclaration<Transaction>,
+    lease: LeaseGuard,
   ): ResultAsync<Attempt, SubscribingFailure> {
     const types = declaration.eventTypes.map((declared) => declared.type).sort();
     return publisherClient
@@ -384,7 +404,7 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
                         processing: { kind: 'running', health: { kind: 'healthy' } },
                       });
                 return prepared
-                  .andThen(() => takeInitialCopy(declaration, id))
+                  .andThen(() => takeInitialCopy(declaration, id, lease))
                   .map(() => ({ kind: 'subscribed' as const, id }));
               }
               case 'active':
@@ -433,6 +453,7 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
       case 'permanent':
       case 'unexpected':
       case 'invalid-dump-item':
+      case 'lease-lost':
         break;
     }
     const failingSince = previous.failingSince ?? now;
@@ -464,11 +485,12 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
   function ensureOne(
     declaration: SubscriptionDeclaration<Transaction>,
     rounds: number,
+    lease: LeaseGuard,
   ): ResultAsync<void, StoreFailure> {
     const current = subscribing.get(declaration.publisher);
     if (current === undefined || current.kind === 'subscribed') return okAsync(undefined);
     if (current.nextAttemptAt.getTime() > clock.now().getTime()) return okAsync(undefined);
-    return subscribeOnce(declaration)
+    return subscribeOnce(declaration, lease)
       .map((attempt) => {
         switch (attempt.kind) {
           case 'subscribed':
@@ -482,6 +504,8 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
         }
       })
       .orElse((failure) => {
+        // Losing the lease is not a failure: whoever holds it now carries on.
+        if (failure.kind === 'lease-lost') return okAsync(false);
         subscribing.set(
           declaration.publisher,
           afterSubscribingFailure(declaration.publisher, current, failure),
@@ -489,13 +513,13 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
         return okAsync(false);
       })
       .andThen((again) =>
-        again && rounds > 0 ? ensureOne(declaration, rounds - 1) : okAsync(undefined),
+        again && rounds > 0 ? ensureOne(declaration, rounds - 1, lease) : okAsync(undefined),
       );
   }
 
-  function ensureSubscribed(): ResultAsync<void, StoreFailure> {
+  function ensureSubscribed(lease: LeaseGuard = noLeaseRequired): ResultAsync<void, StoreFailure> {
     return ResultAsync.combine(
-      config.subscriptions.map((declaration) => ensureOne(declaration, 1)),
+      config.subscriptions.map((declaration) => ensureOne(declaration, 1, lease)),
     ).map(() => undefined);
   }
 
@@ -513,7 +537,7 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
     const { subscription, events } = body as Record<string, unknown>;
     if (typeof subscription !== 'string') return invalid('subscription is missing');
     if (!Array.isArray(events)) return invalid('events is not an array');
-    if (events.length > MAX_BATCH) return invalid(`more than ${MAX_BATCH} events`);
+    if (events.length > MAX_BATCH_SIZE) return invalid(`more than ${MAX_BATCH_SIZE} events`);
     const parsed: LoggedEvent[] = [];
     for (const raw of events) {
       const event = parseEnvelope(raw);
@@ -697,8 +721,23 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
     subscription: SubscriberSubscription,
     health: QueueHealth,
     remaining: number,
+    lease: LeaseGuard,
   ): ResultAsync<void, StoreFailure> {
     if (remaining === 0) return okAsync(undefined);
+    // Never two processors on one inbox: stop as soon as another instance has the lease.
+    return lease
+      .stillHeld()
+      .andThen((held) =>
+        held ? processNext(subscription, health, remaining, lease) : okAsync(undefined),
+      );
+  }
+
+  function processNext(
+    subscription: SubscriberSubscription,
+    health: QueueHealth,
+    remaining: number,
+    lease: LeaseGuard,
+  ): ResultAsync<void, StoreFailure> {
     return processOldest(subscription)
       .andThen((processed): ResultAsync<void, StoreFailure> => {
         const recovered =
@@ -719,10 +758,10 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
                     .andThen((fresh) =>
                       fresh === undefined || fresh.processing.kind !== 'running'
                         ? okAsync(undefined)
-                        : processInbox(fresh, fresh.processing.health, remaining - 1),
+                        : processInbox(fresh, fresh.processing.health, remaining - 1, lease),
                     ),
                 )
-              : processInbox(subscription, health, remaining - 1);
+              : processInbox(subscription, health, remaining - 1, lease);
         }
       })
       .orElse((failure) => {
@@ -741,6 +780,7 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
 
   function processSubscription(
     subscription: SubscriberSubscription,
+    lease: LeaseGuard,
   ): ResultAsync<void, StoreFailure> {
     const now = clock.now();
     switch (subscription.processing.kind) {
@@ -764,15 +804,19 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
           });
         }
         if (!isDue(health, now)) return okAsync(undefined);
-        return processInbox(subscription, health, MAX_EVENTS_PER_PASS);
+        return processInbox(subscription, health, MAX_EVENTS_PER_PASS, lease);
       }
     }
   }
 
-  function processPending(): ResultAsync<void, StoreFailure> {
+  function processPending(lease: LeaseGuard = noLeaseRequired): ResultAsync<void, StoreFailure> {
     return store
       .listSubscriptions()
-      .andThen((subscriptions) => ResultAsync.combine(subscriptions.map(processSubscription)))
+      .andThen((subscriptions) =>
+        ResultAsync.combine(
+          subscriptions.map((subscription) => processSubscription(subscription, lease)),
+        ),
+      )
       .map(() => undefined);
   }
 

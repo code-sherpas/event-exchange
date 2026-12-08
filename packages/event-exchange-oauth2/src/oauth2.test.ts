@@ -284,3 +284,16 @@ describe('obtaining a credential', () => {
     expect(created._unsafeUnwrapErr().kind).toBe('invalid-encryption-key');
   });
 });
+
+describe('forgetting a refused credential', () => {
+  it('deletes the stored token, so the next call asks for a new one', async () => {
+    issuer = await startTestIssuer({ clients: [SCHOOL], profile: 'auth0' });
+    const cache = new MemoryTokenCache();
+    const credentials = provider(cache);
+    await credentials.authorizationFor('people-web-service');
+    (await credentials.forget('people-web-service'))._unsafeUnwrap();
+    expect(cache.tokens.size).toBe(0);
+    await credentials.authorizationFor('people-web-service');
+    expect(issuer.tokenRequests).toHaveLength(2);
+  });
+});

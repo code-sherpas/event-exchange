@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { trace } from '@opentelemetry/api';
 import { createEventExchange } from './exchange.js';
-import { errAsync } from 'neverthrow';
+import { errAsync, okAsync } from 'neverthrow';
+import { createPublisher } from './publisher.js';
+import { createHttpSubscriberClient } from './http/client.js';
 import { continueTrace, currentTraceparent } from './trace.js';
 import {
   MemoryLeaseStore,
@@ -503,5 +505,74 @@ describe('the command line', () => {
   it('prints its usage for anything else', async () => {
     const world = createWorld();
     expect(await world.publisher.commandLine(['explode'])).toMatchObject({ exitCode: 2 });
+  });
+});
+
+describe('what the review found', () => {
+  it('answers a path with a malformed escape as a route that does not exist', async () => {
+    const world = createWorld();
+    const response = await world.publisher.handleRequest(
+      new Request(`${PUBLISHER_URL}/v1/subscriptions/%E0%A4%A`, { method: 'DELETE' }),
+    );
+    expect(response.status).toBe(404);
+  });
+
+  it('refuses a subscriber that receives over plain HTTP, unless allowed', async () => {
+    const world = createWorld();
+    const outcome = await publisherOf(world).subscribe(SUBSCRIBER, {
+      types: [PERSON_CHANGED],
+      deliveryUrl: 'http://school.test/v1/deliveries',
+    });
+    expect(outcome._unsafeUnwrap()._unsafeUnwrapErr()).toMatchObject({ kind: 'invalid-request' });
+  });
+
+  it('forgets a credential the other application refused, so the next call asks for a new one', async () => {
+    const forgotten: string[] = [];
+    const client = createHttpSubscriberClient({
+      credentials: {
+        authorizationFor: () => okAsync('Bearer refused'),
+        forget: (application) => {
+          forgotten.push(application);
+          return okAsync(undefined);
+        },
+      },
+      fetch: async () =>
+        new Response(JSON.stringify({ error: { code: 'expired-token', message: 'old' } }), {
+          status: 401,
+        }),
+    });
+    const outcome = await client.deliver(
+      { subscriber: SUBSCRIBER, deliveryUrl: `${SUBSCRIBER_URL}/v1/deliveries` },
+      { subscriptionId: '6f1c2b9a-8e4d-4f30-92ab-45cd00000000', events: [] },
+    );
+    expect(outcome._unsafeUnwrapErr()).toMatchObject({ kind: 'credentials-rejected' });
+    expect(forgotten).toEqual([SUBSCRIBER]);
+  });
+
+  it('refuses a batch size a subscriber would refuse', () => {
+    const created = createEventExchange<MemoryTransaction>({
+      application: PUBLISHER,
+      basePath: '',
+      callerIdentifier: testCallerIdentifier([]),
+      credentials: testCredentials(PUBLISHER),
+      reporter: new RecordingReporter(),
+      leases: new MemoryLeaseStore(),
+      publisher: {
+        eventTypes: [{ type: PERSON_CHANGED, schema: personChanged }],
+        allowList: {},
+        store: new MemoryPublisherStore(),
+      },
+    });
+    expect(created.isOk()).toBe(true);
+    const tooBig = createPublisher({
+      application: PUBLISHER,
+      eventTypes: [{ type: PERSON_CHANGED, schema: personChanged }],
+      allowList: {},
+      store: new MemoryPublisherStore(),
+      subscriberClient: { deliver: () => okAsync({ acceptedUpTo: 0 }) },
+      reporter: new RecordingReporter(),
+      batchSize: 101,
+    });
+    expect(tooBig._unsafeUnwrapErr().problems).toEqual([expect.stringContaining('batch size')]);
   });
 });

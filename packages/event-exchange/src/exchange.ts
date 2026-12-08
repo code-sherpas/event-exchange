@@ -37,6 +37,8 @@ export interface EventExchangeConfig<Transaction> {
   readonly publisher?: {
     readonly eventTypes: readonly PublishedEventType[];
     readonly allowList: Readonly<Record<string, readonly string[]>>;
+    /** Only for tests and local development: accept subscribers over plain HTTP. */
+    readonly allowHttpDeliveryUrls?: boolean;
     readonly store: PublisherStore<Transaction>;
   };
   readonly subscriber?: {
@@ -98,6 +100,9 @@ export function createEventExchange<Transaction>(
       ...(config.ids === undefined ? {} : { ids: config.ids }),
       eventTypes: config.publisher.eventTypes,
       allowList: config.publisher.allowList,
+      ...(config.publisher.allowHttpDeliveryUrls === undefined
+        ? {}
+        : { allowHttpDeliveryUrls: config.publisher.allowHttpDeliveryUrls }),
       store: config.publisher.store,
       subscriberClient: createHttpSubscriberClient(http),
     });

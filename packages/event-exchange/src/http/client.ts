@@ -86,10 +86,12 @@ function call(
       if (answer.status >= 200 && answer.status < 300) return okAsync(answer);
       const { code, message } = errorOf(answer.body);
       if (answer.status === 401)
-        return errAsync({
-          kind: 'credentials-rejected',
-          message: `${target} refused the credentials: ${code}: ${message}`,
-        });
+        return config.credentials.forget(target).andThen(() =>
+          errAsync<Answer, CallFailure>({
+            kind: 'credentials-rejected',
+            message: `${target} refused the credentials: ${code}: ${message}`,
+          }),
+        );
       if (answer.status >= 500 || answer.status === 429 || answer.status === 408)
         return errAsync({
           kind: 'unreachable',

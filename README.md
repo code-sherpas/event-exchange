@@ -47,7 +47,8 @@ runner ── POST {subscriber}/v1/deliveries  ─────────▶   
   permanent — retried five times in about thirty minutes, then that queue **stops** until
   someone resumes it. No event is ever skipped.
 - **One runner** per application at a time, chosen by a lease in the database, looks for work
-  about every second and wakes up at once when its own instance records or receives.
+  about every second and wakes up at once when its own instance records or receives. A long
+  pass renews the lease between batches and pages, and stops as soon as it has lost it.
 - **Retention**: the publisher keeps an event accepted by every subscriber of its type for seven
   days; the subscriber deletes what it processed.
 
@@ -193,6 +194,9 @@ itself — something from another publisher not there yet — or `permanent` for
 not. A handler that throws is permanent.
 
 ### Routes and start
+
+Subscribers receive over HTTPS: a publisher refuses a delivery address over plain HTTP unless
+`allowHttpDeliveryUrls` is set, which is only for tests and local development.
 
 Every route hangs from `basePath`: `POST /v1/subscriptions`, `DELETE /v1/subscriptions/{id}`,
 `GET /v1/subscriptions/{id}/dump`, `POST /v1/subscriptions/{id}/activate` on a publisher, and

@@ -527,12 +527,14 @@ export function createPostgresSubscriberStore<Transaction>(
       });
     },
 
+    // Locked, as a second guard after the runner's lease: a second processor waits instead of
+    // processing the same event. Not `skip locked`, which would take the next one, out of order.
     oldestInboxEvent(opened, subscriptionId) {
       return run(
         database.within(opened),
         'read the inbox',
         `select ${EVENT_COLUMNS}, source from event_exchange.received_event
-         where subscription_id = $1::uuid order by position limit 1`,
+         where subscription_id = $1::uuid order by position limit 1 for update`,
         [subscriptionId],
       ).map((rows) =>
         rows[0] === undefined ? undefined : toEvent(rows[0], String(rows[0]['source'])),

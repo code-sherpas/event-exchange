@@ -43,7 +43,10 @@ export class RecordingReporter implements FailureReporter {
  * Never use them outside tests; {@link testCallerIdentifier} accepts anyone who knows the format.
  */
 export function testCredentials(application: string): CredentialProvider {
-  return { authorizationFor: () => okAsync(`Bearer test-application ${application}`) };
+  return {
+    authorizationFor: () => okAsync(`Bearer test-application ${application}`),
+    forget: () => okAsync(undefined),
+  };
 }
 
 /** Identifies callers that present {@link testCredentials}, among the applications it knows. */

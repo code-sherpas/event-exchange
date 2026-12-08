@@ -1,4 +1,4 @@
-import { ResultAsync, okAsync } from 'neverthrow';
+import { Result, ResultAsync, okAsync } from 'neverthrow';
 import type { CallerIdentifier, CallerRejection, StoreFailure } from '../ports.js';
 import type {
   ActivateRefusal,
@@ -149,6 +149,12 @@ type Route =
   | { readonly kind: 'wrong-method' }
   | { readonly kind: 'unknown' };
 
+/** A malformed escape, such as `%E0%A4%A`, is a route that does not exist, not a crash. */
+const decodePathSegment = Result.fromThrowable(
+  (segment: string) => decodeURIComponent(segment),
+  () => 'malformed-path' as const,
+);
+
 function matchRoute(method: string, path: string): Route {
   const segments = path.split('/').filter((segment) => segment !== '');
   if (segments[0] !== PROTOCOL_VERSION) return { kind: 'unknown' };
@@ -160,7 +166,9 @@ function matchRoute(method: string, path: string): Route {
   if (resource !== 'subscriptions') return { kind: 'unknown' };
   if (segments.length === 2) return expect('POST', { kind: 'subscribe' });
   if (id === undefined) return { kind: 'unknown' };
-  const decoded = decodeURIComponent(id);
+  const decodedId = decodePathSegment(id);
+  if (decodedId.isErr()) return { kind: 'unknown' };
+  const decoded = decodedId.value;
   if (segments.length === 3) return expect('DELETE', { kind: 'unsubscribe', id: decoded });
   if (segments.length === 4 && action === 'dump')
     return expect('GET', { kind: 'dump', id: decoded });
