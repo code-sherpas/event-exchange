@@ -1,5 +1,5 @@
 import { ResultAsync, err, errAsync, ok, okAsync, type Result } from 'neverthrow';
-import { toEnvelope, type LoggedEvent } from './events.js';
+import { MAX_BATCH_SIZE, toEnvelope, type LoggedEvent } from './events.js';
 import { isApplicationName, isEventTypeName, sameTypes } from './names.js';
 import type {
   Clock,
@@ -8,6 +8,7 @@ import type {
   EventToAppend,
   FailureReporter,
   IdGenerator,
+  LeaseGuard,
   PublisherStore,
   StoreFailure,
   SubscriberClient,
@@ -24,7 +25,7 @@ import {
   type PublisherSubscription,
 } from './subscriptions.js';
 import { currentTraceparent } from './trace.js';
-import { systemClock, randomIds } from './defaults.js';
+import { noLeaseRequired, systemClock, randomIds } from './defaults.js';
 
 export type DumpReadFailure = { readonly kind: 'dump-read-failure'; readonly cause: unknown };
 
@@ -57,8 +58,13 @@ export interface PublisherConfig<Transaction> {
   readonly reporter: FailureReporter;
   readonly clock?: Clock;
   readonly ids?: IdGenerator;
-  /** Events per delivery. */
+  /** Events per delivery, from 1 to {@link MAX_BATCH_SIZE}. */
   readonly batchSize?: number;
+  /**
+   * Accept subscribers that receive over plain HTTP. Only for tests and local development:
+   * events carry personal data and every delivery carries a token.
+   */
+  readonly allowHttpDeliveryUrls?: boolean;
   /** How long a delivered event is kept. */
   readonly retentionMs?: number;
 }
@@ -157,7 +163,7 @@ export interface Publisher<Transaction> {
   activate(caller: string, id: string): ResultAsync<Result<void, ActivateRefusal>, StoreFailure>;
 
   /** One pass of delivery to every subscription that is due. The runner calls it. */
-  deliverPending(): ResultAsync<void, StoreFailure>;
+  deliverPending(lease?: LeaseGuard): ResultAsync<void, StoreFailure>;
   /** Deletes delivered events older than the retention. */
   deleteDeliveredEvents(): ResultAsync<number, StoreFailure>;
 
@@ -170,7 +176,7 @@ export interface Publisher<Transaction> {
   unsubscribe(id: string): ResultAsync<'deleted' | 'not-found', StoreFailure>;
 }
 
-const DEFAULT_BATCH_SIZE = 100;
+const DEFAULT_BATCH_SIZE = MAX_BATCH_SIZE;
 const DEFAULT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_DUMP_PAGE = 500;
 /** Batches delivered to one subscription in one pass, so one busy subscriber cannot hold the runner. */
@@ -196,12 +202,22 @@ function validateConfiguration<T>(config: PublisherConfig<T>): Result<void, Conf
           `the allow list gives "${subscriber}" the type "${type}", which is not published`,
         );
   }
+  const { batchSize } = config;
+  if (
+    batchSize !== undefined &&
+    (!Number.isSafeInteger(batchSize) || batchSize < 1 || batchSize > MAX_BATCH_SIZE)
+  )
+    problems.push(
+      `the batch size must be between 1 and ${MAX_BATCH_SIZE}, which is what a subscriber accepts`,
+    );
   return problems.length === 0 ? ok(undefined) : err({ kind: 'invalid-configuration', problems });
 }
 
-function isDeliveryUrl(value: string): boolean {
+/** Events carry personal data and every delivery carries a token: HTTPS, unless a test allows HTTP. */
+function isDeliveryUrl(value: string, allowHttp: boolean): boolean {
   const parsed = URL.canParse(value) ? new URL(value) : undefined;
-  return parsed !== undefined && (parsed.protocol === 'https:' || parsed.protocol === 'http:');
+  if (parsed === undefined) return false;
+  return parsed.protocol === 'https:' || (allowHttp && parsed.protocol === 'http:');
 }
 
 export function createPublisher<Transaction>(
@@ -293,7 +309,7 @@ function buildPublisher<Transaction>(config: PublisherConfig<Transaction>): Publ
   ): ResultAsync<Result<SubscribeOutcome, SubscribeRefusal>, StoreFailure> {
     if (request.types.length === 0)
       return okAsync(err({ kind: 'invalid-request', problem: 'no event types' }));
-    if (!isDeliveryUrl(request.deliveryUrl))
+    if (!isDeliveryUrl(request.deliveryUrl, config.allowHttpDeliveryUrls === true))
       return okAsync(
         err({ kind: 'invalid-request', problem: 'the delivery URL is not an http(s) URL' }),
       );
@@ -489,8 +505,22 @@ function buildPublisher<Transaction>(config: PublisherConfig<Transaction>): Publ
   function deliverBatches(
     subscription: PublisherSubscription & { readonly status: { readonly kind: 'active' } },
     remaining: number,
+    lease: LeaseGuard,
   ): ResultAsync<void, StoreFailure> {
     if (remaining === 0) return okAsync(undefined);
+    // Another instance may have taken over while the previous batch was out: stop then.
+    return lease
+      .stillHeld()
+      .andThen((held) =>
+        held ? deliverNextBatch(subscription, remaining, lease) : okAsync(undefined),
+      );
+  }
+
+  function deliverNextBatch(
+    subscription: PublisherSubscription & { readonly status: { readonly kind: 'active' } },
+    remaining: number,
+    lease: LeaseGuard,
+  ): ResultAsync<void, StoreFailure> {
     return store
       .readEventsAfter(subscription.acceptedUpTo, subscription.types, batchSize)
       .andThen((events: readonly LoggedEvent[]) => {
@@ -526,7 +556,7 @@ function buildPublisher<Transaction>(config: PublisherConfig<Transaction>): Publ
                 case 'saved':
                   return events.length < batchSize
                     ? okAsync(undefined)
-                    : deliverBatches(advanced, remaining - 1);
+                    : deliverBatches(advanced, remaining - 1, lease);
                 case 'not-found':
                 case 'changed-meanwhile':
                   // Unsubscribed, resumed or otherwise changed while this batch was out:
@@ -558,7 +588,10 @@ function buildPublisher<Transaction>(config: PublisherConfig<Transaction>): Publ
       });
   }
 
-  function deliverTo(subscription: PublisherSubscription): ResultAsync<void, StoreFailure> {
+  function deliverTo(
+    subscription: PublisherSubscription,
+    lease: LeaseGuard,
+  ): ResultAsync<void, StoreFailure> {
     const now = clock.now();
     switch (subscription.status.kind) {
       case 'stopped':
@@ -599,15 +632,18 @@ function buildPublisher<Transaction>(config: PublisherConfig<Transaction>): Publ
         return deliverBatches(
           { ...subscription, status: subscription.status },
           MAX_BATCHES_PER_PASS,
+          lease,
         );
       }
     }
   }
 
-  function deliverPending(): ResultAsync<void, StoreFailure> {
+  function deliverPending(lease: LeaseGuard = noLeaseRequired): ResultAsync<void, StoreFailure> {
     return store
       .listSubscriptions()
-      .andThen((subscriptions) => ResultAsync.combine(subscriptions.map(deliverTo)))
+      .andThen((subscriptions) =>
+        ResultAsync.combine(subscriptions.map((subscription) => deliverTo(subscription, lease))),
+      )
       .map(() => undefined);
   }
 

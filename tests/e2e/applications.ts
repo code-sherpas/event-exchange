@@ -172,6 +172,8 @@ export async function startPeople(
         { type: 'person.deleted.v1', schema: personDeletedV1 },
       ],
       allowList: options.allowList,
+      // The test applications listen on 127.0.0.1 over plain HTTP.
+      allowHttpDeliveryUrls: true,
       store: createPostgresPublisherStore(db.database, { application: PEOPLE }),
     },
   })._unsafeUnwrap();

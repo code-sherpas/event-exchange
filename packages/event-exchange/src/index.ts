@@ -54,6 +54,7 @@ export {
 export { toNodeListener } from './http/node.js';
 export { PROTOCOL_VERSION, joinUrl, routes } from './http/routes.js';
 export {
+  MAX_BATCH_SIZE,
   formatInstant,
   parseEnvelope,
   parseInstant,

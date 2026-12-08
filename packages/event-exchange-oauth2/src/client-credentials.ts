@@ -183,5 +183,11 @@ function buildProvider(config: ClientCredentialsConfig, key: Buffer): Credential
       inFlight.set(audience, pending);
       return new ResultAsync(pending).map((token) => `Bearer ${token}`);
     },
+    forget(application) {
+      const audience = config.audiences[application];
+      if (audience === undefined) return okAsync(undefined);
+      // If the token cannot be deleted, it is still asked for again once it expires.
+      return config.cache.delete(audience).orElse(() => okAsync(undefined));
+    },
   };
 }

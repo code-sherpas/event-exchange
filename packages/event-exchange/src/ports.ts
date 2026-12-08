@@ -37,6 +37,11 @@ export type CredentialFailure =
 export interface CredentialProvider {
   /** The value of the `Authorization` header, opaque to the library. */
   authorizationFor(application: string): ResultAsync<string, CredentialFailure>;
+  /**
+   * Forgets the credential for `application`, because it refused it: the next call asks
+   * for a new one instead of sending the refused one again until it expires.
+   */
+  forget(application: string): ResultAsync<void, never>;
 }
 
 export type CallerRejectionReason =
@@ -219,6 +224,15 @@ export interface SubscriberStore<Transaction> {
     position: number,
   ): ResultAsync<void, StoreFailure>;
   inboxSummary(subscriptionId: string): ResultAsync<InboxSummary, StoreFailure>;
+}
+
+/**
+ * Whether this instance still holds the runner's lease, renewing it when it is due. A pass
+ * that takes long — many batches, an initial copy of many pages — asks before each batch
+ * or page, and stops as soon as the answer is no: another instance has taken over.
+ */
+export interface LeaseGuard {
+  stillHeld(): ResultAsync<boolean, StoreFailure>;
 }
 
 export interface LeaseStore {

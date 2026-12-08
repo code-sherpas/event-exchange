@@ -18,6 +18,9 @@ export interface LoggedEvent {
   readonly data: unknown;
 }
 
+/** The most events one delivery carries: the publisher sends no more, the subscriber accepts no more. */
+export const MAX_BATCH_SIZE = 100;
+
 /** CloudEvents 1.0 in JSON, with the three extensions this library adds. */
 export interface EventEnvelope {
   readonly specversion: '1.0';
