@@ -1,0 +1,694 @@
+import { ResultAsync, err, errAsync, ok, okAsync, type Result } from 'neverthrow';
+import { toEnvelope, type LoggedEvent } from './events.js';
+import { isApplicationName, isEventTypeName, sameTypes } from './names.js';
+import type {
+  Clock,
+  DumpItem,
+  DumpPage,
+  EventToAppend,
+  FailureReporter,
+  IdGenerator,
+  PublisherStore,
+  StoreFailure,
+  SubscriberClient,
+  SubscriptionState,
+} from './ports.js';
+import { validateAgainstSchema, type SchemaViolation, type StandardSchemaV1 } from './schema.js';
+import {
+  STALE_INITIAL_COPY_MS,
+  afterFailure,
+  isDue,
+  longFailureDue,
+  markLongFailureReported,
+  type FailureClass,
+  type PublisherSubscription,
+} from './subscriptions.js';
+import { currentTraceparent } from './trace.js';
+import { systemClock, randomIds } from './defaults.js';
+
+export type DumpReadFailure = { readonly kind: 'dump-read-failure'; readonly cause: unknown };
+
+/** Reads the current state of every aggregate of one type, a page at a time. */
+export type DumpReader = (page: {
+  readonly cursor: string | null;
+  readonly limit: number;
+}) => ResultAsync<DumpPage, DumpReadFailure>;
+
+export interface PublishedEventType {
+  /** With its major version: `user.changed.v1`. */
+  readonly type: string;
+  /** The schema of `data`, from the publisher's events package. */
+  readonly schema: StandardSchemaV1;
+  /**
+   * Reads the current state for a new subscription's initial copy. Left out for a type
+   * that describes no state of its own, such as a deletion: its dump is empty.
+   */
+  readonly dump?: DumpReader;
+}
+
+export interface PublisherConfig<Transaction> {
+  /** This application's name, as Application Type Names gives it. */
+  readonly application: string;
+  readonly eventTypes: readonly PublishedEventType[];
+  /** Which application may receive which types. Anything else is refused. */
+  readonly allowList: Readonly<Record<string, readonly string[]>>;
+  readonly store: PublisherStore<Transaction>;
+  readonly subscriberClient: SubscriberClient;
+  readonly reporter: FailureReporter;
+  readonly clock?: Clock;
+  readonly ids?: IdGenerator;
+  /** Events per delivery. */
+  readonly batchSize?: number;
+  /** How long a delivered event is kept. */
+  readonly retentionMs?: number;
+}
+
+export type ConfigurationError = {
+  readonly kind: 'invalid-configuration';
+  readonly problems: readonly string[];
+};
+
+/** What a business operation records, as the last step of its transaction. */
+export interface EventToRecord {
+  readonly type: string;
+  /** The id of the aggregate. */
+  readonly subject: string;
+  /** The aggregate's version after the change. */
+  readonly subjectVersion: number;
+  /** The whole state of the aggregate; for a deletion, its id and version. */
+  readonly data: unknown;
+}
+
+export type RecordFailure =
+  | { readonly kind: 'unknown-event-type'; readonly type: string }
+  | { readonly kind: 'invalid-event'; readonly type: string; readonly problem: string }
+  | SchemaViolation
+  | StoreFailure;
+
+export type SubscribeRefusal =
+  | { readonly kind: 'invalid-request'; readonly problem: string }
+  | { readonly kind: 'unknown-type'; readonly types: readonly string[] }
+  | { readonly kind: 'not-authorized'; readonly types: readonly string[] }
+  | { readonly kind: 'different-types'; readonly existing: readonly string[] };
+
+export type SubscribeOutcome = {
+  readonly created: boolean;
+  readonly id: string;
+  readonly state: SubscriptionState;
+};
+
+export type OwnSubscriptionRefusal =
+  { readonly kind: 'subscription-not-found' } | { readonly kind: 'not-your-subscription' };
+
+export type DumpRefusal =
+  | OwnSubscriptionRefusal
+  | { readonly kind: 'not-in-initial-copy' }
+  | { readonly kind: 'type-not-in-subscription'; readonly type: string }
+  | { readonly kind: 'invalid-request'; readonly problem: string };
+
+export type DumpFailure =
+  | DumpReadFailure
+  | { readonly kind: 'invalid-dump-item'; readonly type: string; readonly problem: string };
+
+export type ActivateRefusal = OwnSubscriptionRefusal | { readonly kind: 'subscription-stopped' };
+
+export interface PublisherSubscriptionReport {
+  readonly subscription: PublisherSubscription;
+  readonly pending: number;
+  readonly oldestPending: Date | undefined;
+}
+
+export type RetiredTypeStillSubscribed = {
+  readonly kind: 'retired-type-still-subscribed';
+  readonly type: string;
+  readonly subscribers: readonly string[];
+};
+
+export interface Publisher<Transaction> {
+  readonly application: string;
+  /**
+   * Records the events in the caller's transaction. Call it last, once, with every event
+   * the operation produced: nothing is sent until the transaction commits.
+   */
+  record(
+    transaction: Transaction,
+    events: readonly EventToRecord[],
+  ): ResultAsync<void, RecordFailure>;
+  /** Called after each successful record, so the runner of this instance wakes up. */
+  onRecorded(listener: () => void): void;
+
+  subscribe(
+    caller: string,
+    request: { readonly types: readonly string[]; readonly deliveryUrl: string },
+  ): ResultAsync<Result<SubscribeOutcome, SubscribeRefusal>, StoreFailure>;
+  unsubscribeFor(
+    caller: string,
+    id: string,
+  ): ResultAsync<Result<void, OwnSubscriptionRefusal>, StoreFailure>;
+  dumpPage(
+    caller: string,
+    request: {
+      readonly subscriptionId: string;
+      readonly type: string;
+      readonly cursor: string | null;
+      readonly limit: number;
+    },
+  ): ResultAsync<Result<DumpPage, DumpRefusal>, StoreFailure | DumpFailure>;
+  activate(caller: string, id: string): ResultAsync<Result<void, ActivateRefusal>, StoreFailure>;
+
+  /** One pass of delivery to every subscription that is due. The runner calls it. */
+  deliverPending(): ResultAsync<void, StoreFailure>;
+  /** Deletes delivered events older than the retention. */
+  deleteDeliveredEvents(): ResultAsync<number, StoreFailure>;
+
+  /** Refuses to go on while a type no longer published still has subscriptions. */
+  checkNoRetiredTypeIsSubscribed(): ResultAsync<void, RetiredTypeStillSubscribed | StoreFailure>;
+  status(): ResultAsync<readonly PublisherSubscriptionReport[], StoreFailure>;
+  resume(
+    id: string,
+  ): ResultAsync<'resumed' | 'not-found' | 'not-stopped' | 'changed-meanwhile', StoreFailure>;
+  unsubscribe(id: string): ResultAsync<'deleted' | 'not-found', StoreFailure>;
+}
+
+const DEFAULT_BATCH_SIZE = 100;
+const DEFAULT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+const MAX_DUMP_PAGE = 500;
+/** Batches delivered to one subscription in one pass, so one busy subscriber cannot hold the runner. */
+const MAX_BATCHES_PER_PASS = 20;
+
+function validateConfiguration<T>(config: PublisherConfig<T>): Result<void, ConfigurationError> {
+  const problems: string[] = [];
+  if (!isApplicationName(config.application))
+    problems.push(`"${config.application}" is not an application name`);
+  const published = new Set<string>();
+  for (const { type } of config.eventTypes) {
+    if (!isEventTypeName(type))
+      problems.push(`"${type}" is not an event type with its major version`);
+    if (published.has(type)) problems.push(`"${type}" is declared twice`);
+    published.add(type);
+  }
+  for (const [subscriber, types] of Object.entries(config.allowList)) {
+    if (!isApplicationName(subscriber))
+      problems.push(`the allow list names "${subscriber}", which is not an application name`);
+    for (const type of types)
+      if (!published.has(type))
+        problems.push(
+          `the allow list gives "${subscriber}" the type "${type}", which is not published`,
+        );
+  }
+  return problems.length === 0 ? ok(undefined) : err({ kind: 'invalid-configuration', problems });
+}
+
+function isDeliveryUrl(value: string): boolean {
+  const parsed = URL.canParse(value) ? new URL(value) : undefined;
+  return parsed !== undefined && (parsed.protocol === 'https:' || parsed.protocol === 'http:');
+}
+
+export function createPublisher<Transaction>(
+  config: PublisherConfig<Transaction>,
+): Result<Publisher<Transaction>, ConfigurationError> {
+  return validateConfiguration(config).map(() => buildPublisher(config));
+}
+
+function buildPublisher<Transaction>(config: PublisherConfig<Transaction>): Publisher<Transaction> {
+  const { store, reporter, subscriberClient } = config;
+  const clock = config.clock ?? systemClock;
+  const ids = config.ids ?? randomIds;
+  const batchSize = config.batchSize ?? DEFAULT_BATCH_SIZE;
+  const retentionMs = config.retentionMs ?? DEFAULT_RETENTION_MS;
+  const eventTypes = new Map(config.eventTypes.map((declared) => [declared.type, declared]));
+  const listeners: Array<() => void> = [];
+
+  function prepare(event: EventToRecord): ResultAsync<EventToAppend, RecordFailure> {
+    const declared = eventTypes.get(event.type);
+    if (declared === undefined) return errAsync({ kind: 'unknown-event-type', type: event.type });
+    if (typeof event.subject !== 'string' || event.subject === '')
+      return errAsync({ kind: 'invalid-event', type: event.type, problem: 'the subject is empty' });
+    if (!Number.isSafeInteger(event.subjectVersion) || event.subjectVersion < 1)
+      return errAsync({
+        kind: 'invalid-event',
+        type: event.type,
+        problem: 'the subject version is not a positive integer',
+      });
+    return validateAgainstSchema(event.type, declared.schema, event.data).map(() => ({
+      id: ids.uuid(),
+      source: config.application,
+      type: event.type,
+      subject: event.subject,
+      subjectVersion: event.subjectVersion,
+      time: clock.now(),
+      traceparent: currentTraceparent(),
+      data: event.data,
+    }));
+  }
+
+  function record(
+    transaction: Transaction,
+    events: readonly EventToRecord[],
+  ): ResultAsync<void, RecordFailure> {
+    if (events.length === 0) return okAsync(undefined);
+    return ResultAsync.combine(events.map(prepare))
+      .andThen((prepared) => store.appendEvents(transaction, prepared))
+      .map(() => {
+        for (const listener of listeners) listener();
+      });
+  }
+
+  function ownSubscription(
+    caller: string,
+    id: string,
+  ): ResultAsync<Result<PublisherSubscription, OwnSubscriptionRefusal>, StoreFailure> {
+    return store.findSubscriptionById(id).map((found) => {
+      if (found === undefined) return err({ kind: 'subscription-not-found' as const });
+      if (found.subscriber !== caller) return err({ kind: 'not-your-subscription' as const });
+      return ok(found);
+    });
+  }
+
+  function answerExisting(
+    existing: PublisherSubscription,
+    request: { readonly types: readonly string[]; readonly deliveryUrl: string },
+  ): ResultAsync<Result<SubscribeOutcome, SubscribeRefusal>, StoreFailure> {
+    if (!sameTypes(existing.types, request.types))
+      return okAsync(err({ kind: 'different-types', existing: existing.types }));
+    const outcome = ok<SubscribeOutcome, SubscribeRefusal>({
+      created: false,
+      id: existing.id,
+      state: existing.status.kind,
+    });
+    if (existing.deliveryUrl === request.deliveryUrl) return okAsync(outcome);
+    // The subscriber moved: the subscription is the same, only its address changes.
+    return store
+      .saveSubscription({
+        ...existing,
+        deliveryUrl: request.deliveryUrl,
+        revision: existing.revision + 1,
+      })
+      .map(() => outcome);
+  }
+
+  function subscribe(
+    caller: string,
+    request: { readonly types: readonly string[]; readonly deliveryUrl: string },
+  ): ResultAsync<Result<SubscribeOutcome, SubscribeRefusal>, StoreFailure> {
+    if (request.types.length === 0)
+      return okAsync(err({ kind: 'invalid-request', problem: 'no event types' }));
+    if (!isDeliveryUrl(request.deliveryUrl))
+      return okAsync(
+        err({ kind: 'invalid-request', problem: 'the delivery URL is not an http(s) URL' }),
+      );
+    const unknown = request.types.filter((type) => !eventTypes.has(type));
+    if (unknown.length > 0) return okAsync(err({ kind: 'unknown-type', types: unknown }));
+    const allowed = new Set(config.allowList[caller] ?? []);
+    const forbidden = request.types.filter((type) => !allowed.has(type));
+    if (forbidden.length > 0) return okAsync(err({ kind: 'not-authorized', types: forbidden }));
+
+    return store.findSubscriptionBySubscriber(caller).andThen((existing) => {
+      if (existing !== undefined) return answerExisting(existing, request);
+      return store.highestPosition().andThen((position) => {
+        const subscription: PublisherSubscription = {
+          id: ids.uuid(),
+          subscriber: caller,
+          types: [...new Set(request.types)].sort(),
+          deliveryUrl: request.deliveryUrl,
+          registeredAtPosition: position,
+          acceptedUpTo: position,
+          createdAt: clock.now(),
+          revision: 1,
+          status: { kind: 'initial-copy', staleReported: false },
+        };
+        return store.insertSubscription(subscription).andThen((inserted) => {
+          switch (inserted) {
+            case 'inserted':
+              return okAsync(
+                ok<SubscribeOutcome, SubscribeRefusal>({
+                  created: true,
+                  id: subscription.id,
+                  state: 'initial-copy',
+                }),
+              );
+            case 'subscriber-already-subscribed':
+              // Two requests of the same subscriber raced; answer from the winner.
+              return store
+                .findSubscriptionBySubscriber(caller)
+                .andThen((winner) =>
+                  winner === undefined
+                    ? subscribe(caller, request)
+                    : answerExisting(winner, request),
+                );
+          }
+        });
+      });
+    });
+  }
+
+  function unsubscribeFor(
+    caller: string,
+    id: string,
+  ): ResultAsync<Result<void, OwnSubscriptionRefusal>, StoreFailure> {
+    return ownSubscription(caller, id).andThen((owned) => {
+      if (owned.isErr()) return okAsync(err(owned.error));
+      return store.deleteSubscription(id).map((deleted) => {
+        switch (deleted) {
+          case 'deleted':
+            return ok(undefined);
+          case 'not-found':
+            return err({ kind: 'subscription-not-found' as const });
+        }
+      });
+    });
+  }
+
+  function validateDumpItem(
+    declared: PublishedEventType,
+    item: DumpItem,
+  ): ResultAsync<DumpItem, DumpFailure> {
+    if (typeof item.subject !== 'string' || item.subject === '')
+      return errAsync({ kind: 'invalid-dump-item', type: declared.type, problem: 'empty subject' });
+    if (!Number.isSafeInteger(item.subjectVersion) || item.subjectVersion < 1)
+      return errAsync({
+        kind: 'invalid-dump-item',
+        type: declared.type,
+        problem: `subject ${item.subject} has no positive version`,
+      });
+    return validateAgainstSchema(declared.type, declared.schema, item.data)
+      .map(() => item)
+      .mapErr((violation) => ({
+        kind: 'invalid-dump-item' as const,
+        type: declared.type,
+        problem: `subject ${item.subject}: ${violation.issues.join('; ')}`,
+      }));
+  }
+
+  function dumpPage(
+    caller: string,
+    request: {
+      readonly subscriptionId: string;
+      readonly type: string;
+      readonly cursor: string | null;
+      readonly limit: number;
+    },
+  ): ResultAsync<Result<DumpPage, DumpRefusal>, StoreFailure | DumpFailure> {
+    if (!Number.isSafeInteger(request.limit) || request.limit < 1 || request.limit > MAX_DUMP_PAGE)
+      return okAsync(
+        err({
+          kind: 'invalid-request',
+          problem: `the limit is not between 1 and ${MAX_DUMP_PAGE}`,
+        }),
+      );
+    return ownSubscription(caller, request.subscriptionId).andThen(
+      (owned): ResultAsync<Result<DumpPage, DumpRefusal>, StoreFailure | DumpFailure> => {
+        if (owned.isErr()) return okAsync(err(owned.error));
+        const subscription = owned.value;
+        if (subscription.status.kind !== 'initial-copy')
+          return okAsync(err({ kind: 'not-in-initial-copy' }));
+        if (!subscription.types.includes(request.type))
+          return okAsync(err({ kind: 'type-not-in-subscription', type: request.type }));
+        const declared = eventTypes.get(request.type);
+        if (declared?.dump === undefined) return okAsync(ok({ items: [], nextCursor: null }));
+        return declared
+          .dump({ cursor: request.cursor, limit: request.limit })
+          .andThen((page) =>
+            ResultAsync.combine(page.items.map((item) => validateDumpItem(declared, item))).map(
+              (items) => ok<DumpPage, DumpRefusal>({ items, nextCursor: page.nextCursor }),
+            ),
+          );
+      },
+    );
+  }
+
+  function activate(
+    caller: string,
+    id: string,
+  ): ResultAsync<Result<void, ActivateRefusal>, StoreFailure> {
+    return ownSubscription(caller, id).andThen(
+      (owned): ResultAsync<Result<void, ActivateRefusal>, StoreFailure> => {
+        if (owned.isErr()) return okAsync(err(owned.error));
+        const subscription = owned.value;
+        switch (subscription.status.kind) {
+          case 'active':
+            return okAsync(ok(undefined));
+          case 'stopped':
+            return okAsync(err({ kind: 'subscription-stopped' }));
+          case 'initial-copy':
+            return store
+              .saveSubscription({
+                ...subscription,
+                revision: subscription.revision + 1,
+                status: { kind: 'active', health: { kind: 'healthy' } },
+              })
+              .andThen((saved) => {
+                switch (saved) {
+                  case 'saved':
+                    for (const listener of listeners) listener();
+                    return okAsync(ok<void, ActivateRefusal>(undefined));
+                  case 'not-found':
+                    return okAsync(err<void, ActivateRefusal>({ kind: 'subscription-not-found' }));
+                  case 'changed-meanwhile':
+                    return activate(caller, id);
+                }
+              });
+        }
+      },
+    );
+  }
+
+  function save(subscription: PublisherSubscription): ResultAsync<boolean, StoreFailure> {
+    return store
+      .saveSubscription({ ...subscription, revision: subscription.revision + 1 })
+      .map((saved) => saved === 'saved');
+  }
+
+  function failDelivery(
+    subscription: PublisherSubscription & { readonly status: { readonly kind: 'active' } },
+    failure: { readonly class: FailureClass; readonly message: string },
+  ): ResultAsync<void, StoreFailure> {
+    const now = clock.now();
+    const next = afterFailure(subscription.status.health, failure, now);
+    switch (next.kind) {
+      case 'retry':
+        return save({ ...subscription, status: { kind: 'active', health: next.health } }).map(
+          () => undefined,
+        );
+      case 'stop':
+        return save({
+          ...subscription,
+          status: { kind: 'stopped', stoppedAt: now, lastError: next.lastError },
+        }).map((saved) => {
+          if (saved)
+            reporter.report({
+              kind: 'delivery-stopped',
+              subscriptionId: subscription.id,
+              subscriber: subscription.subscriber,
+              lastError: next.lastError,
+            });
+        });
+    }
+  }
+
+  function deliverBatches(
+    subscription: PublisherSubscription & { readonly status: { readonly kind: 'active' } },
+    remaining: number,
+  ): ResultAsync<void, StoreFailure> {
+    if (remaining === 0) return okAsync(undefined);
+    return store
+      .readEventsAfter(subscription.acceptedUpTo, subscription.types, batchSize)
+      .andThen((events: readonly LoggedEvent[]) => {
+        const last = events[events.length - 1];
+        if (last === undefined) {
+          if (subscription.status.health.kind === 'healthy') return okAsync(undefined);
+          return save({
+            ...subscription,
+            status: { kind: 'active', health: { kind: 'healthy' } },
+          }).map(() => undefined);
+        }
+        return subscriberClient
+          .deliver(
+            { subscriber: subscription.subscriber, deliveryUrl: subscription.deliveryUrl },
+            { subscriptionId: subscription.id, events: events.map(toEnvelope) },
+          )
+          .andThen(({ acceptedUpTo }) => {
+            // A subscriber cannot accept what it was not sent.
+            const accepted = Math.min(acceptedUpTo, last.position);
+            if (accepted <= subscription.acceptedUpTo)
+              return failDelivery(subscription, {
+                class: 'permanent',
+                message: `the subscriber accepted nothing (up to ${acceptedUpTo}, after ${subscription.acceptedUpTo})`,
+              });
+            const advanced = {
+              ...subscription,
+              acceptedUpTo: accepted,
+              revision: subscription.revision + 1,
+              status: { kind: 'active' as const, health: { kind: 'healthy' as const } },
+            };
+            return store.saveSubscription(advanced).andThen((saved) => {
+              switch (saved) {
+                case 'saved':
+                  return events.length < batchSize
+                    ? okAsync(undefined)
+                    : deliverBatches(advanced, remaining - 1);
+                case 'not-found':
+                case 'changed-meanwhile':
+                  // Unsubscribed, resumed or otherwise changed while this batch was out:
+                  // the next pass starts from what is stored.
+                  return okAsync(undefined);
+              }
+            });
+          })
+          .orElse((failure) => {
+            switch (failure.kind) {
+              case 'store-failure':
+                return errAsync(failure);
+              case 'unreachable':
+                return failDelivery(subscription, { class: 'transient', message: failure.message });
+              case 'refused':
+                return failDelivery(subscription, {
+                  class: 'permanent',
+                  message: `refused with ${failure.status} ${failure.code}: ${failure.message}`,
+                });
+              case 'credentials-rejected':
+                reporter.report({
+                  kind: 'credentials-rejected',
+                  towards: subscription.subscriber,
+                  message: failure.message,
+                });
+                return failDelivery(subscription, { class: 'permanent', message: failure.message });
+            }
+          });
+      });
+  }
+
+  function deliverTo(subscription: PublisherSubscription): ResultAsync<void, StoreFailure> {
+    const now = clock.now();
+    switch (subscription.status.kind) {
+      case 'stopped':
+        return okAsync(undefined);
+      case 'initial-copy': {
+        const stale = now.getTime() - subscription.createdAt.getTime() >= STALE_INITIAL_COPY_MS;
+        if (!stale || subscription.status.staleReported) return okAsync(undefined);
+        return save({ ...subscription, status: { kind: 'initial-copy', staleReported: true } }).map(
+          (saved) => {
+            if (saved)
+              reporter.report({
+                kind: 'initial-copy-stuck',
+                subscriptionId: subscription.id,
+                subscriber: subscription.subscriber,
+                since: subscription.createdAt,
+              });
+          },
+        );
+      }
+      case 'active': {
+        const { health } = subscription.status;
+        if (longFailureDue(health, now) && health.kind === 'retrying') {
+          return save({
+            ...subscription,
+            status: { kind: 'active', health: markLongFailureReported(health) },
+          }).map((saved) => {
+            if (saved)
+              reporter.report({
+                kind: 'delivery-failing-for-an-hour',
+                subscriptionId: subscription.id,
+                subscriber: subscription.subscriber,
+                failingSince: health.failingSince,
+                lastError: health.lastError,
+              });
+          });
+        }
+        if (!isDue(health, now)) return okAsync(undefined);
+        return deliverBatches(
+          { ...subscription, status: subscription.status },
+          MAX_BATCHES_PER_PASS,
+        );
+      }
+    }
+  }
+
+  function deliverPending(): ResultAsync<void, StoreFailure> {
+    return store
+      .listSubscriptions()
+      .andThen((subscriptions) => ResultAsync.combine(subscriptions.map(deliverTo)))
+      .map(() => undefined);
+  }
+
+  function status(): ResultAsync<readonly PublisherSubscriptionReport[], StoreFailure> {
+    return store.listSubscriptions().andThen((subscriptions) =>
+      ResultAsync.combine(
+        subscriptions.map((subscription) =>
+          store
+            .countEventsAfter(subscription.acceptedUpTo, subscription.types)
+            .map(({ count, oldest }) => ({
+              subscription,
+              pending: count,
+              oldestPending: oldest,
+            })),
+        ),
+      ),
+    );
+  }
+
+  function resume(
+    id: string,
+  ): ResultAsync<'resumed' | 'not-found' | 'not-stopped' | 'changed-meanwhile', StoreFailure> {
+    return store.findSubscriptionById(id).andThen((subscription) => {
+      if (subscription === undefined) return okAsync('not-found' as const);
+      if (subscription.status.kind !== 'stopped') return okAsync('not-stopped' as const);
+      return store
+        .saveSubscription({
+          ...subscription,
+          revision: subscription.revision + 1,
+          status: { kind: 'active', health: { kind: 'healthy' } },
+        })
+        .map((saved) => {
+          switch (saved) {
+            case 'saved':
+              for (const listener of listeners) listener();
+              return 'resumed' as const;
+            case 'not-found':
+              return 'not-found' as const;
+            case 'changed-meanwhile':
+              return 'changed-meanwhile' as const;
+          }
+        });
+    });
+  }
+
+  function checkNoRetiredTypeIsSubscribed(): ResultAsync<
+    void,
+    RetiredTypeStillSubscribed | StoreFailure
+  > {
+    return store.listSubscriptions().andThen((subscriptions) => {
+      for (const subscription of subscriptions) {
+        const retired = subscription.types.find((type) => !eventTypes.has(type));
+        if (retired !== undefined)
+          return errAsync<void, RetiredTypeStillSubscribed>({
+            kind: 'retired-type-still-subscribed',
+            type: retired,
+            subscribers: subscriptions
+              .filter((other) => other.types.includes(retired))
+              .map((other) => other.subscriber),
+          });
+      }
+      return okAsync(undefined);
+    });
+  }
+
+  return {
+    application: config.application,
+    record,
+    onRecorded: (listener) => {
+      listeners.push(listener);
+    },
+    subscribe,
+    unsubscribeFor,
+    dumpPage,
+    activate,
+    deliverPending,
+    deleteDeliveredEvents: () =>
+      store.deleteDeliveredEventsRecordedBefore(new Date(clock.now().getTime() - retentionMs)),
+    checkNoRetiredTypeIsSubscribed,
+    status,
+    resume,
+    unsubscribe: (id) => store.deleteSubscription(id),
+  };
+}

@@ -1,0 +1,291 @@
+import type { ResultAsync } from 'neverthrow';
+import type { EventEnvelope, LoggedEvent } from './events.js';
+import type { PublisherSubscription, SubscriberSubscription } from './subscriptions.js';
+
+/*
+ * The interfaces the library needs and does not implement. Each application hands
+ * them in: storage from `@code-sherpas/event-exchange-postgres`, credentials and caller
+ * identification from `@code-sherpas/event-exchange-oauth2`, and the failure reporter
+ * from its own error tracking.
+ */
+
+export interface Clock {
+  now(): Date;
+}
+
+export interface IdGenerator {
+  /** A new UUIDv4. */
+  uuid(): string;
+}
+
+/** Anything the storage could not do. The library treats it as transient: it retries. */
+export type StoreFailure = {
+  readonly kind: 'store-failure';
+  readonly operation: string;
+  readonly cause: unknown;
+};
+
+// ---------------------------------------------------------------- authentication
+
+export type CredentialFailure =
+  /** The credential provider did not answer: transient. */
+  | { readonly kind: 'provider-unavailable'; readonly message: string }
+  /** The provider refused this application's own credentials: it will not fix itself. */
+  | { readonly kind: 'credentials-rejected'; readonly message: string };
+
+/** The credential this application presents when it calls `application`. */
+export interface CredentialProvider {
+  /** The value of the `Authorization` header, opaque to the library. */
+  authorizationFor(application: string): ResultAsync<string, CredentialFailure>;
+}
+
+export type CallerRejectionReason =
+  | 'missing-credentials'
+  | 'malformed-token'
+  | 'invalid-token'
+  | 'expired-token'
+  | 'wrong-audience'
+  | 'person-token'
+  | 'unknown-application';
+
+export type CallerRejection =
+  | { readonly kind: 'rejected'; readonly reason: CallerRejectionReason; readonly message: string }
+  /** The verifier could not check the token, for instance its keys could not be fetched. */
+  | { readonly kind: 'verifier-unavailable'; readonly message: string };
+
+/** Who is calling: the name of an application, or why the call is refused. */
+export interface CallerIdentifier {
+  identify(authorization: string | undefined): ResultAsync<string, CallerRejection>;
+}
+
+// ---------------------------------------------------------------- failure reporting
+
+/**
+ * The failures the library reports to the application's error tracking. Each is one
+ * that nobody recovers from without a person, or one that has lasted long enough to
+ * need one. A retry that recovers is never reported.
+ */
+export type ReportedFailure =
+  | {
+      readonly kind: 'delivery-stopped';
+      readonly subscriptionId: string;
+      readonly subscriber: string;
+      readonly lastError: string;
+    }
+  | {
+      readonly kind: 'delivery-failing-for-an-hour';
+      readonly subscriptionId: string;
+      readonly subscriber: string;
+      readonly failingSince: Date;
+      readonly lastError: string;
+    }
+  | {
+      readonly kind: 'processing-stopped';
+      readonly subscriptionId: string;
+      readonly publisher: string;
+      readonly position: number;
+      readonly lastError: string;
+    }
+  | {
+      readonly kind: 'processing-failing-for-an-hour';
+      readonly subscriptionId: string;
+      readonly publisher: string;
+      readonly failingSince: Date;
+      readonly lastError: string;
+    }
+  | {
+      readonly kind: 'initial-copy-stuck';
+      readonly subscriptionId: string;
+      readonly subscriber: string;
+      readonly since: Date;
+    }
+  | {
+      readonly kind: 'subscription-refused';
+      readonly publisher: string;
+      readonly reason: string;
+      readonly message: string;
+    }
+  | {
+      readonly kind: 'subscribing-failing-for-an-hour';
+      readonly publisher: string;
+      readonly failingSince: Date;
+      readonly lastError: string;
+    }
+  | {
+      readonly kind: 'credentials-rejected';
+      readonly towards: string;
+      readonly message: string;
+    }
+  | {
+      readonly kind: 'runner-failing-for-an-hour';
+      readonly role: 'publisher' | 'subscriber';
+      readonly failingSince: Date;
+      readonly lastError: string;
+    };
+
+export interface FailureReporter {
+  report(failure: ReportedFailure): void;
+}
+
+// ---------------------------------------------------------------- storage
+
+export type EventToAppend = Omit<LoggedEvent, 'position'>;
+
+export type SaveOutcome = 'saved' | 'not-found' | 'changed-meanwhile';
+
+export interface PublisherStore<Transaction> {
+  /**
+   * Appends the events to the log inside the caller's transaction, in order. Takes the
+   * log's transaction-scoped lock before asking for positions, so positions commit in
+   * the order they were given.
+   */
+  appendEvents(
+    transaction: Transaction,
+    events: readonly EventToAppend[],
+  ): ResultAsync<readonly LoggedEvent[], StoreFailure>;
+  /** The highest position committed, or 0. */
+  highestPosition(): ResultAsync<number, StoreFailure>;
+  /** Events after `position` of the given types, in order of position. */
+  readEventsAfter(
+    position: number,
+    types: readonly string[],
+    limit: number,
+  ): ResultAsync<readonly LoggedEvent[], StoreFailure>;
+  countEventsAfter(
+    position: number,
+    types: readonly string[],
+  ): ResultAsync<{ readonly count: number; readonly oldest: Date | undefined }, StoreFailure>;
+  /**
+   * Deletes the events recorded before `cutoff` that every subscription receiving their
+   * type has accepted. Returns how many it deleted.
+   */
+  deleteDeliveredEventsRecordedBefore(cutoff: Date): ResultAsync<number, StoreFailure>;
+
+  findSubscriptionById(id: string): ResultAsync<PublisherSubscription | undefined, StoreFailure>;
+  findSubscriptionBySubscriber(
+    subscriber: string,
+  ): ResultAsync<PublisherSubscription | undefined, StoreFailure>;
+  listSubscriptions(): ResultAsync<readonly PublisherSubscription[], StoreFailure>;
+  /** Inserts it, unless the subscriber already has one. */
+  insertSubscription(
+    subscription: PublisherSubscription,
+  ): ResultAsync<'inserted' | 'subscriber-already-subscribed', StoreFailure>;
+  /** Saves it only if nobody saved it since `revision - 1`; its `revision` is the new one. */
+  saveSubscription(subscription: PublisherSubscription): ResultAsync<SaveOutcome, StoreFailure>;
+  deleteSubscription(id: string): ResultAsync<'deleted' | 'not-found', StoreFailure>;
+}
+
+export interface InboxSummary {
+  readonly count: number;
+  readonly oldest: Date | undefined;
+}
+
+export interface SubscriberStore<Transaction> {
+  /** Runs `work` in one transaction, committed when it returns ok and rolled back when it returns err. */
+  transaction<T, E>(
+    work: (transaction: Transaction) => ResultAsync<T, E>,
+  ): ResultAsync<T, E | StoreFailure>;
+
+  findSubscriptionByPublisher(
+    publisher: string,
+  ): ResultAsync<SubscriberSubscription | undefined, StoreFailure>;
+  findSubscriptionById(id: string): ResultAsync<SubscriberSubscription | undefined, StoreFailure>;
+  listSubscriptions(): ResultAsync<readonly SubscriberSubscription[], StoreFailure>;
+  /** Inserts it, replacing whatever this publisher had, with its inbox. */
+  replaceSubscription(subscription: SubscriberSubscription): ResultAsync<void, StoreFailure>;
+  saveSubscription(subscription: SubscriberSubscription): ResultAsync<SaveOutcome, StoreFailure>;
+  /** Deletes it with its inbox. */
+  deleteSubscription(id: string): ResultAsync<'deleted' | 'not-found', StoreFailure>;
+
+  /**
+   * Stores, in one transaction, the events whose position is greater than the last one
+   * received, and moves that mark to the greatest position in the batch.
+   */
+  receiveEvents(
+    subscriptionId: string,
+    events: readonly LoggedEvent[],
+  ): ResultAsync<
+    | { readonly kind: 'received'; readonly acceptedUpTo: number }
+    | { readonly kind: 'unknown-subscription' },
+    StoreFailure
+  >;
+  oldestInboxEvent(
+    transaction: Transaction,
+    subscriptionId: string,
+  ): ResultAsync<LoggedEvent | undefined, StoreFailure>;
+  deleteInboxEvent(
+    transaction: Transaction,
+    subscriptionId: string,
+    position: number,
+  ): ResultAsync<void, StoreFailure>;
+  inboxSummary(subscriptionId: string): ResultAsync<InboxSummary, StoreFailure>;
+}
+
+export interface LeaseStore {
+  /** Takes or renews the lease `name` for `holder` until `until`, if it is free, expired or already theirs. */
+  acquire(name: string, holder: string, until: Date, now: Date): ResultAsync<boolean, StoreFailure>;
+  release(name: string, holder: string): ResultAsync<void, StoreFailure>;
+  /** Claims the job `name` if it last ran before `notRunSince`; true when this caller should run it. */
+  claimPeriodicJob(name: string, now: Date, notRunSince: Date): ResultAsync<boolean, StoreFailure>;
+}
+
+// ---------------------------------------------------------------- the other side
+
+export type CallFailure =
+  /** No answer, a timeout, a server error: transient. */
+  | { readonly kind: 'unreachable'; readonly message: string }
+  /** The other application answered with a refusal: permanent. */
+  | {
+      readonly kind: 'refused';
+      readonly status: number;
+      readonly code: string;
+      readonly message: string;
+    }
+  /** It refused this application's credentials, or the provider did. */
+  | { readonly kind: 'credentials-rejected'; readonly message: string };
+
+export type SubscriptionState = 'initial-copy' | 'active' | 'stopped';
+
+export interface DumpPage {
+  readonly items: readonly DumpItem[];
+  readonly nextCursor: string | null;
+}
+
+export interface DumpItem {
+  readonly subject: string;
+  readonly subjectVersion: number;
+  readonly data: unknown;
+}
+
+/** What a subscriber asks of a publisher. */
+export interface PublisherClient {
+  subscribe(
+    publisher: string,
+    request: { readonly types: readonly string[]; readonly deliveryUrl: string },
+  ): ResultAsync<
+    { readonly id: string; readonly state: SubscriptionState; readonly created: boolean },
+    CallFailure
+  >;
+  unsubscribe(
+    publisher: string,
+    subscriptionId: string,
+  ): ResultAsync<'deleted' | 'not-found', CallFailure>;
+  dumpPage(
+    publisher: string,
+    request: {
+      readonly subscriptionId: string;
+      readonly type: string;
+      readonly cursor: string | null;
+      readonly limit: number;
+    },
+  ): ResultAsync<DumpPage, CallFailure>;
+  activate(publisher: string, subscriptionId: string): ResultAsync<void, CallFailure>;
+}
+
+/** What a publisher asks of a subscriber. */
+export interface SubscriberClient {
+  deliver(
+    target: { readonly subscriber: string; readonly deliveryUrl: string },
+    batch: { readonly subscriptionId: string; readonly events: readonly EventEnvelope[] },
+  ): ResultAsync<{ readonly acceptedUpTo: number }, CallFailure>;
+}

@@ -1,0 +1,98 @@
+# State model
+
+The transition tables and the outcomes of every operation of the library, as
+[Exhaustive State Coverage](https://github.com/code-sherpas/software-development-standards/blob/main/exhaustive-state-coverage.md)
+asks. The types that implement them are in `packages/event-exchange/src/subscriptions.ts`;
+each cell has its test, named after it, in `publisher-subscription.test.ts` and
+`subscriber-inbox.test.ts`, and each outcome in `outcomes.test.ts`.
+
+**Alerts.** Where a cell says _reported_, the library reports to the application's error
+tracking through its `FailureReporter`. Opening and resolving an alert for those cells is not
+built yet; until it is, _reported_ is all that happens.
+
+## A subscription, in its publisher
+
+States: **initial copy** (registered; events after the registration wait), **active**
+(delivered in order; healthy, or retrying after failures) and **stopped** (a permanent failure
+outlived its retries; nothing is delivered until someone resumes it).
+
+| State ↓ / what happens → | Subscribe, same types                            | Subscribe, other types   | Ask for the initial copy     | Activate           | An event is recorded | A delivery is accepted          | A transient failure             | A permanent failure, after 5 retries | 1 h failing                      | 24 h           | Resume                  | Unsubscribe                       |
+| ------------------------ | ------------------------------------------------ | ------------------------ | ---------------------------- | ------------------ | -------------------- | ------------------------------- | ------------------------------- | ------------------------------------ | -------------------------------- | -------------- | ----------------------- | --------------------------------- |
+| None                     | Initial copy, registered at the current position | Initial copy             | Refused: not found           | Refused: not found | —                    | —                               | —                               | —                                    | —                                | —              | Refused: not found      | No effect: not found              |
+| Initial copy             | No change                                        | Refused: different types | A page of the current state  | Active             | Waits, not delivered | —                               | —                               | —                                    | —                                | Reported, once | Refused: not stopped    | Deleted, with what it had pending |
+| Active                   | No change                                        | Refused: different types | Refused: not in initial copy | No change          | Delivered in order   | Accepted mark moves; next batch | Retried, 1 s doubling up to 1 h | Stopped; reported                    | Reported, once; goes on retrying | —              | Refused: not stopped    | Deleted, with what it had pending |
+| Stopped                  | No change                                        | Refused: different types | Refused: not in initial copy | Refused: stopped   | Waits, not delivered | —                               | —                               | —                                    | —                                | —              | Active, retried at once | Deleted, with what it had pending |
+
+Also refused, with the reason: subscribing for an application not on the publisher's list, or
+to a type the list does not give it (_not authorized_); to a type it does not publish
+(_unknown type_); and any route of a subscription by an application other than its subscriber
+(_not your subscription_). A subscriber whose address changed keeps its subscription; only the
+address is updated.
+
+**Pending is a mark, not a row per event.** Delivery is strictly in order and a batch goes out
+only once the previous one is accepted, so «what each subscriber has accepted» is one position
+per subscription, `acceptedUpTo`. The events after it, of the subscription's types, are what is
+pending for it.
+
+**Invariants.** Nothing at or before `acceptedUpTo` is ever delivered again by the publisher on
+its own; nothing after it is ever skipped; `acceptedUpTo` never moves past an event that was not
+sent; one subscription per subscriber.
+
+## A subscription's inbox, in its subscriber
+
+| State ↓ / what happens →                     | A batch with greater positions              | A batch already received | An event that does not satisfy its schema         | Processed                     | A transient failure processing  | A permanent failure, after 5 retries | 1 h failing                      | Resume                   |
+| -------------------------------------------- | ------------------------------------------- | ------------------------ | ------------------------------------------------- | ----------------------------- | ------------------------------- | ------------------------------------ | -------------------------------- | ------------------------ |
+| Running (up to date, or with events pending) | Stored, mark moved; accepted up to its last | Accepted, nothing stored | Whole batch refused (permanent for the publisher) | Deleted; the next one follows | Retried, 1 s doubling up to 1 h | Stopped; reported                    | Reported, once; goes on retrying | Refused: not stopped     |
+| Stopped                                      | Stored; accepted (it keeps receiving)       | Accepted, nothing stored | Whole batch refused                               | —                             | —                               | —                                    | —                                | Running, retried at once |
+
+Also refused: a delivery to a subscription that does not exist, or that belongs to another
+publisher; a batch out of order, over 100 events, or not a batch; an event of a type the
+subscription does not have.
+
+**Invariants.** The receiving mark only moves forward and is never deleted while the
+subscription exists, so a repeat is recognised; events are processed in order of position;
+processing an event and deleting it from the inbox commit together; nothing is ever skipped.
+
+## Who classifies a failure
+
+| Where                 | Transient: retried without end                                                                                          | Permanent: 5 retries in about 30 minutes, then the queue stops                                                                                                                                         |
+| --------------------- | ----------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Delivering            | No answer, a timeout, a 5xx, 408 or 429; the credential provider not answering; the database                            | The subscriber refusing (4xx other than 401 and 408); an answer that makes no sense; the subscriber accepting nothing; credentials refused (401, or by the provider), which is also reported each time |
+| Processing            | What the handler declares transient; the database (unavailable, a write conflict)                                       | What the handler declares permanent; an event that no longer satisfies its schema; a handler that throws or whose result rejects; no handler for the type                                              |
+| Subscribing, at start | Everything is retried, refusals included, waiting 1 s doubling up to 1 h: a refusal clears once the publisher allows it | — (a refusal is reported once per streak; credentials refused, each time)                                                                                                                              |
+
+## Outcomes of each operation
+
+- **Record**: recorded; the type is not published (_unknown event type_); the subject or version
+  is invalid (_invalid event_); the data does not satisfy its schema; the database failed. Any
+  failure fails the caller's operation, so neither the change nor the event stays.
+- **A call to a route**: the caller is identified; or refused, 401, for a missing header, a
+  malformed token, an invalid one (signature, issuer), an expired one, one for another audience,
+  a person's token, or an application nobody listed; or 503 when the keys cannot be fetched.
+- **Subscribe**: created (201); already existed (200); refused for not authorized (403), unknown
+  type (400) or different types (409); the publisher not answering (transient, retried).
+- **Initial copy, a page**: served; refused as not found (404), not yours (403), not in initial
+  copy (409), a type outside the subscription (400); the publisher's read failing (503).
+- **Activate**: active; no change when already active; refused when stopped (409), not found or
+  not yours.
+- **Deliver**: accepted up to N; refused (permanent); no answer or server error (transient);
+  credentials refused (permanent, reported).
+- **Process**: processed; transient; permanent; unexpected (permanent).
+- **Obtain a credential**: the stored token, still valid; renewed; the provider not answering
+  (transient); credentials refused (permanent, reported); a stored token that cannot be
+  decrypted (discarded, and another is asked for).
+- **Command line**: each command says what it did. Resuming what is not stopped, unsubscribing
+  what does not exist, or acting on something that changed meanwhile, is refused with the
+  reason and a non-zero exit.
+- **Start**: refused while a type no longer published still has subscriptions, naming the
+  subscribers.
+
+## Time
+
+| Event                                                                    | Effect                           |
+| ------------------------------------------------------------------------ | -------------------------------- |
+| A queue has failed for an hour                                           | Reported once per failing streak |
+| A subscription has been in initial copy for 24 hours                     | Reported once                    |
+| An event accepted by every subscription of its type is older than 7 days | Deleted by the daily job         |
+| A token is within 5 minutes of expiring                                  | Renewed instead of used          |
+| The runner's lease expires (30 s without renewal)                        | Another instance may take it     |

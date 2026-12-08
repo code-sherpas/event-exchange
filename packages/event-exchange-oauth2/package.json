@@ -1,0 +1,53 @@
+{
+  "name": "@code-sherpas/event-exchange-oauth2",
+  "version": "0.0.0",
+  "description": "Authentication between applications for @code-sherpas/event-exchange: OAuth 2.0 client credentials (RFC 6749) with a token shared, encrypted, by every instance, and JWT access tokens verified as RFC 9068 describes, discovered with RFC 8414. Comes with a preset for Auth0.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/code-sherpas/event-exchange.git",
+    "directory": "packages/event-exchange-oauth2"
+  },
+  "homepage": "https://github.com/code-sherpas/event-exchange#readme",
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "type": "module",
+  "main": "./dist/cjs/index.js",
+  "types": "./dist/cjs/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/esm/index.d.ts",
+        "default": "./dist/esm/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.ts",
+        "default": "./dist/cjs/index.js"
+      }
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "bash ../../scripts/build-package.sh",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "jose": "^5.10.0"
+  },
+  "peerDependencies": {
+    "@code-sherpas/event-exchange": "workspace:^",
+    "neverthrow": "^8.2.0"
+  },
+  "devDependencies": {
+    "@code-sherpas/event-exchange": "workspace:^",
+    "neverthrow": "^8.2.0"
+  }
+}

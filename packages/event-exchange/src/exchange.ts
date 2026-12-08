@@ -1,0 +1,196 @@
+import { ResultAsync, err, ok, okAsync, type Result } from 'neverthrow';
+import type {
+  CallerIdentifier,
+  Clock,
+  CredentialProvider,
+  FailureReporter,
+  IdGenerator,
+  LeaseStore,
+  PublisherStore,
+  StoreFailure,
+  SubscriberStore,
+} from './ports.js';
+import {
+  createPublisher,
+  type ConfigurationError,
+  type PublishedEventType,
+  type Publisher,
+  type RetiredTypeStillSubscribed,
+} from './publisher.js';
+import { createSubscriber, type Subscriber, type SubscriptionDeclaration } from './subscriber.js';
+import { createRunner, type Runner } from './runner.js';
+import { createRequestHandler, type RequestHandler } from './http/server.js';
+import { createHttpPublisherClient, createHttpSubscriberClient } from './http/client.js';
+import { toNodeListener } from './http/node.js';
+import { joinUrl, routes } from './http/routes.js';
+import { runCommandLine, type CommandLineOutcome } from './cli.js';
+
+export interface EventExchangeConfig<Transaction> {
+  /** This application's name, as Application Type Names gives it. */
+  readonly application: string;
+  /** The path prefix of this application's base URL, such as `/event-exchange`. */
+  readonly basePath: string;
+  readonly callerIdentifier: CallerIdentifier;
+  readonly credentials: CredentialProvider;
+  readonly reporter: FailureReporter;
+  readonly leases: LeaseStore;
+  readonly publisher?: {
+    readonly eventTypes: readonly PublishedEventType[];
+    readonly allowList: Readonly<Record<string, readonly string[]>>;
+    readonly store: PublisherStore<Transaction>;
+  };
+  readonly subscriber?: {
+    /** This application's base URL, as its publishers reach it. */
+    readonly baseUrl: string;
+    /** Each publisher's base URL, from the environment. */
+    readonly publishers: Readonly<Record<string, string>>;
+    readonly subscriptions: readonly SubscriptionDeclaration<Transaction>[];
+    readonly store: SubscriberStore<Transaction>;
+  };
+  readonly clock?: Clock;
+  readonly ids?: IdGenerator;
+  readonly intervalMs?: number;
+  readonly httpTimeoutMs?: number;
+  readonly fetch?: typeof fetch;
+}
+
+export interface EventExchange<Transaction> {
+  readonly publisher: Publisher<Transaction> | undefined;
+  readonly subscriber: Subscriber | undefined;
+  /** Every route of the library, for a route handler that receives `Request`s (Next.js). */
+  readonly handleRequest: RequestHandler;
+  /** The same, for Node's `http` and Express. */
+  readonly nodeListener: ReturnType<typeof toNodeListener>;
+  /**
+   * Starts the runners. Refuses while a type no longer published still has subscribers,
+   * naming them, so retiring a type cannot strand a subscription.
+   */
+  start(): ResultAsync<void, RetiredTypeStillSubscribed | StoreFailure>;
+  stop(): Promise<void>;
+  commandLine(args: readonly string[]): Promise<CommandLineOutcome>;
+  /** The runners, for tests that drive passes one at a time. */
+  readonly runners: {
+    readonly publisher: Runner | undefined;
+    readonly subscriber: Runner | undefined;
+  };
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+export function createEventExchange<Transaction>(
+  config: EventExchangeConfig<Transaction>,
+): Result<EventExchange<Transaction>, ConfigurationError> {
+  const http = {
+    credentials: config.credentials,
+    ...(config.httpTimeoutMs === undefined ? {} : { timeoutMs: config.httpTimeoutMs }),
+    ...(config.fetch === undefined ? {} : { fetch: config.fetch }),
+  };
+  const shared = {
+    application: config.application,
+    reporter: config.reporter,
+    ...(config.clock === undefined ? {} : { clock: config.clock }),
+  };
+
+  let publisher: Publisher<Transaction> | undefined;
+  if (config.publisher !== undefined) {
+    const created = createPublisher({
+      ...shared,
+      ...(config.ids === undefined ? {} : { ids: config.ids }),
+      eventTypes: config.publisher.eventTypes,
+      allowList: config.publisher.allowList,
+      store: config.publisher.store,
+      subscriberClient: createHttpSubscriberClient(http),
+    });
+    if (created.isErr()) return err(created.error);
+    publisher = created.value;
+  }
+
+  let subscriber: Subscriber | undefined;
+  if (config.subscriber !== undefined) {
+    const missing = config.subscriber.subscriptions
+      .map((declaration) => declaration.publisher)
+      .filter((name) => config.subscriber?.publishers[name] === undefined);
+    if (missing.length > 0)
+      return err({
+        kind: 'invalid-configuration',
+        problems: missing.map((name) => `no base URL is configured for the publisher "${name}"`),
+      });
+    const created = createSubscriber({
+      ...shared,
+      deliveryUrl: joinUrl(config.subscriber.baseUrl, routes.deliveries),
+      subscriptions: config.subscriber.subscriptions,
+      store: config.subscriber.store,
+      publisherClient: createHttpPublisherClient({
+        ...http,
+        publishers: config.subscriber.publishers,
+      }),
+    });
+    if (created.isErr()) return err(created.error);
+    subscriber = created.value;
+  }
+
+  const runnerShared = {
+    leases: config.leases,
+    reporter: config.reporter,
+    ...(config.clock === undefined ? {} : { clock: config.clock }),
+    ...(config.ids === undefined ? {} : { ids: config.ids }),
+    ...(config.intervalMs === undefined ? {} : { intervalMs: config.intervalMs }),
+  };
+  const publisherRunner =
+    publisher === undefined
+      ? undefined
+      : createRunner({
+          ...runnerShared,
+          role: 'publisher',
+          steps: [publisher.deliverPending],
+          periodicJobs: [
+            {
+              name: 'delete-delivered-events',
+              everyMs: DAY_MS,
+              run: publisher.deleteDeliveredEvents,
+            },
+          ],
+        });
+  const subscriberRunner =
+    subscriber === undefined
+      ? undefined
+      : createRunner({
+          ...runnerShared,
+          role: 'subscriber',
+          steps: [subscriber.ensureSubscribed, subscriber.processPending],
+        });
+  if (publisherRunner !== undefined) publisher?.onRecorded(publisherRunner.wake);
+  if (subscriberRunner !== undefined) subscriber?.onReceived(subscriberRunner.wake);
+
+  const handleRequest = createRequestHandler({
+    basePath: config.basePath,
+    callerIdentifier: config.callerIdentifier,
+    ...(publisher === undefined ? {} : { publisher }),
+    ...(subscriber === undefined ? {} : { subscriber }),
+  });
+
+  return ok({
+    publisher,
+    subscriber,
+    handleRequest,
+    nodeListener: toNodeListener(handleRequest),
+    start() {
+      const checked: ResultAsync<void, RetiredTypeStillSubscribed | StoreFailure> =
+        publisher === undefined ? okAsync(undefined) : publisher.checkNoRetiredTypeIsSubscribed();
+      return checked.map(() => {
+        publisherRunner?.start();
+        subscriberRunner?.start();
+      });
+    },
+    async stop() {
+      await Promise.all([publisherRunner?.stop(), subscriberRunner?.stop()]);
+    },
+    commandLine: (args) =>
+      runCommandLine(args, {
+        ...(publisher === undefined ? {} : { publisher }),
+        ...(subscriber === undefined ? {} : { subscriber }),
+        ...(config.clock === undefined ? {} : { clock: config.clock }),
+      }),
+    runners: { publisher: publisherRunner, subscriber: subscriberRunner },
+  });
+}
