@@ -1,0 +1,390 @@
+import { describe, expect, it } from 'vitest';
+import type { PublisherSubscription } from './subscriptions.js';
+import { PERMANENT_WAITS_MS } from './subscriptions.js';
+import {
+  PERSON_CHANGED,
+  PERSON_DELETED,
+  SUBSCRIBER,
+  SUBSCRIBER_URL,
+  createWorld,
+  type World,
+} from './__tests__/world.js';
+
+/*
+ * The subscription as its publisher keeps it: one test per cell of the table in
+ * docs/state-model.md («Suscripción (en el publicador)»).
+ */
+
+const BOTH = [PERSON_CHANGED, PERSON_DELETED];
+const DELIVERY_URL = `${SUBSCRIBER_URL}/v1/deliveries`;
+const HOUR = 60 * 60 * 1000;
+
+type State = 'none' | 'initial-copy' | 'active' | 'stopped';
+
+function own(world: World) {
+  const publisher = world.publisher.publisher;
+  if (publisher === undefined) throw new Error('no publisher');
+  return publisher;
+}
+
+async function subscribe(world: World, types: readonly string[] = BOTH) {
+  return (
+    await own(world).subscribe(SUBSCRIBER, { types, deliveryUrl: DELIVERY_URL })
+  )._unsafeUnwrap();
+}
+
+/** Puts the subscription in `state`, the way the protocol gets it there. */
+async function arrange(state: State): Promise<World> {
+  const world = createWorld();
+  if (state === 'none') return world;
+  await subscribe(world);
+  if (state === 'initial-copy') return world;
+  (await own(world).activate(SUBSCRIBER, world.subscriptionId()))._unsafeUnwrap();
+  if (state === 'active') return world;
+  // Stopped is reached through permanent failures; the test that does it is below.
+  const subscription = stored(world);
+  world.publisherStore.subscriptions.set(subscription.id, {
+    ...subscription,
+    revision: subscription.revision + 1,
+    status: { kind: 'stopped', stoppedAt: world.clock.now(), lastError: 'refused' },
+  });
+  return world;
+}
+
+function stored(world: World): PublisherSubscription {
+  const subscription = world.publisherStore.subscriptions.get(world.subscriptionId());
+  if (subscription === undefined) throw new Error('no subscription');
+  return subscription;
+}
+
+function stateOf(world: World): string {
+  return world.publisherStore.subscriptions.size === 0 ? 'none' : stored(world).status.kind;
+}
+
+describe('subscribing with the same types', () => {
+  it('creates the subscription in initial copy, registered at the current position, when there is none', async () => {
+    const world = await arrange('none');
+    await world.savePeople({ id: 'ana', name: 'Ana' });
+    const outcome = await subscribe(world);
+    expect(outcome._unsafeUnwrap()).toMatchObject({ created: true, state: 'initial-copy' });
+    expect(stored(world)).toMatchObject({ registeredAtPosition: 1, acceptedUpTo: 1 });
+  });
+
+  it.each(['initial-copy', 'active', 'stopped'] as const)(
+    'changes nothing in %s',
+    async (state) => {
+      const world = await arrange(state);
+      const before = stored(world);
+      const outcome = await subscribe(world);
+      expect(outcome._unsafeUnwrap()).toEqual({ created: false, id: before.id, state });
+      expect(stored(world)).toEqual(before);
+    },
+  );
+});
+
+describe('subscribing with other types', () => {
+  it('creates the subscription when there is none', async () => {
+    const world = await arrange('none');
+    expect((await subscribe(world, [PERSON_CHANGED]))._unsafeUnwrap().created).toBe(true);
+  });
+
+  it.each(['initial-copy', 'active', 'stopped'] as const)(
+    'is refused in %s, naming the types it has',
+    async (state) => {
+      const world = await arrange(state);
+      const before = stored(world);
+      const outcome = await subscribe(world, [PERSON_CHANGED]);
+      expect(outcome._unsafeUnwrapErr()).toEqual({
+        kind: 'different-types',
+        existing: [...BOTH].sort(),
+      });
+      expect(stored(world)).toEqual(before);
+    },
+  );
+});
+
+describe('asking for the initial copy', () => {
+  it('serves a page in initial copy', async () => {
+    const world = await arrange('initial-copy');
+    await world.savePeople({ id: 'ana', name: 'Ana' });
+    const page = await own(world).dumpPage(SUBSCRIBER, {
+      subscriptionId: world.subscriptionId(),
+      type: PERSON_CHANGED,
+      cursor: null,
+      limit: 10,
+    });
+    expect(page._unsafeUnwrap()._unsafeUnwrap()).toEqual({
+      items: [{ subject: 'ana', subjectVersion: 1, data: { id: 'ana', name: 'Ana' } }],
+      nextCursor: null,
+    });
+  });
+
+  it('is refused when the subscription does not exist', async () => {
+    const world = await arrange('none');
+    const page = await own(world).dumpPage(SUBSCRIBER, {
+      subscriptionId: '6f1c2b9a-8e4d-4f30-92ab-45cd00000000',
+      type: PERSON_CHANGED,
+      cursor: null,
+      limit: 10,
+    });
+    expect(page._unsafeUnwrap()._unsafeUnwrapErr()).toEqual({ kind: 'subscription-not-found' });
+  });
+
+  it.each(['active', 'stopped'] as const)('is refused in %s', async (state) => {
+    const world = await arrange(state);
+    const page = await own(world).dumpPage(SUBSCRIBER, {
+      subscriptionId: world.subscriptionId(),
+      type: PERSON_CHANGED,
+      cursor: null,
+      limit: 10,
+    });
+    expect(page._unsafeUnwrap()._unsafeUnwrapErr()).toEqual({ kind: 'not-in-initial-copy' });
+  });
+});
+
+describe('activating', () => {
+  it('is refused when the subscription does not exist', async () => {
+    const world = await arrange('none');
+    const outcome = await own(world).activate(SUBSCRIBER, '6f1c2b9a-8e4d-4f30-92ab-45cd00000000');
+    expect(outcome._unsafeUnwrap()._unsafeUnwrapErr()).toEqual({ kind: 'subscription-not-found' });
+  });
+
+  it('moves initial copy to active', async () => {
+    const world = await arrange('initial-copy');
+    (await own(world).activate(SUBSCRIBER, world.subscriptionId()))._unsafeUnwrap()._unsafeUnwrap();
+    expect(stored(world).status).toEqual({ kind: 'active', health: { kind: 'healthy' } });
+  });
+
+  it('changes nothing when already active', async () => {
+    const world = await arrange('active');
+    const before = stored(world);
+    expect((await own(world).activate(SUBSCRIBER, before.id))._unsafeUnwrap().isOk()).toBe(true);
+    expect(stored(world)).toEqual(before);
+  });
+
+  it('is refused when stopped', async () => {
+    const world = await arrange('stopped');
+    const outcome = await own(world).activate(SUBSCRIBER, world.subscriptionId());
+    expect(outcome._unsafeUnwrap()._unsafeUnwrapErr()).toEqual({ kind: 'subscription-stopped' });
+    expect(stateOf(world)).toBe('stopped');
+  });
+});
+
+describe('an event is recorded', () => {
+  it('stays pending and is not delivered in initial copy', async () => {
+    const world = await arrange('initial-copy');
+    await world.savePeople({ id: 'ana', name: 'Ana' });
+    await world.publisher.runners.publisher?.tick();
+    expect(world.network.requests.filter((request) => request.url.endsWith('/deliveries'))).toEqual(
+      [],
+    );
+    expect((await own(world).status())._unsafeUnwrap()[0]?.pending).toBe(1);
+  });
+
+  it('is delivered in order when active', async () => {
+    const world = createWorld();
+    await world.settle();
+    await world.savePeople({ id: 'ana', name: 'Ana' }, { id: 'bea', name: 'Bea' });
+    await world.settle();
+    expect(stored(world).acceptedUpTo).toBe(2);
+    expect(world.copy.applied.map(({ subject }) => subject)).toEqual(['ana', 'bea']);
+  });
+
+  it('stays pending and is not delivered when stopped', async () => {
+    const world = await arrange('stopped');
+    await world.savePeople({ id: 'ana', name: 'Ana' });
+    await world.publisher.runners.publisher?.tick();
+    expect(world.network.requests.filter((request) => request.url.endsWith('/deliveries'))).toEqual(
+      [],
+    );
+    expect(stored(world).acceptedUpTo).toBe(0);
+  });
+});
+
+describe('delivering to an active subscription', () => {
+  async function activeWithPending(): Promise<World> {
+    const world = createWorld();
+    await world.settle();
+    await world.savePeople({ id: 'ana', name: 'Ana' });
+    return world;
+  }
+
+  it('moves the accepted mark and goes on to the next batch when it is accepted', async () => {
+    const world = await activeWithPending();
+    await world.publisher.runners.publisher?.tick();
+    expect(stored(world).acceptedUpTo).toBe(1);
+    expect(stored(world).status).toEqual({ kind: 'active', health: { kind: 'healthy' } });
+  });
+
+  it('retries a transient failure with a growing wait, and recovers without reporting', async () => {
+    const world = await activeWithPending();
+    world.network.takeDown(SUBSCRIBER_URL);
+    await world.publisher.runners.publisher?.tick();
+    const first = stored(world).status;
+    expect(first).toMatchObject({
+      kind: 'active',
+      health: { kind: 'retrying', transientFailures: 1 },
+    });
+    world.clock.advance(1000);
+    await world.publisher.runners.publisher?.tick();
+    expect(stored(world).status).toMatchObject({ health: { transientFailures: 2 } });
+    // Not due yet: nothing is sent.
+    const sent = world.network.requests.length;
+    await world.publisher.runners.publisher?.tick();
+    expect(world.network.requests.length).toBe(sent);
+    world.network.bringUp(SUBSCRIBER_URL);
+    world.clock.advance(2000);
+    await world.publisher.runners.publisher?.tick();
+    expect(stored(world)).toMatchObject({
+      acceptedUpTo: 1,
+      status: { kind: 'active', health: { kind: 'healthy' } },
+    });
+    expect(world.publisherReporter.reported).toEqual([]);
+  });
+
+  it('stops after five retries of a permanent failure, in about thirty minutes, and reports it', async () => {
+    const world = await activeWithPending();
+    // The subscriber lost its copy of the subscription: every delivery is refused.
+    world.subscriberStore.subscriptions.clear();
+    await world.publisher.runners.publisher?.tick();
+    for (const wait of PERMANENT_WAITS_MS) {
+      expect(stateOf(world)).toBe('active');
+      world.clock.advance(wait);
+      await world.publisher.runners.publisher?.tick();
+    }
+    expect(PERMANENT_WAITS_MS.reduce((total, wait) => total + wait, 0)).toBe(30 * 60 * 1000);
+    expect(stored(world).status).toMatchObject({ kind: 'stopped' });
+    expect(world.publisherReporter.kinds()).toEqual(['delivery-stopped']);
+    // Only that queue stops, and nothing is skipped: the event is still pending.
+    expect(stored(world).acceptedUpTo).toBe(0);
+  });
+
+  it('reports once when it has failed for an hour, and goes on retrying', async () => {
+    const world = await activeWithPending();
+    world.network.takeDown(SUBSCRIBER_URL);
+    for (let minutes = 0; minutes <= 70; minutes += 5) {
+      await world.publisher.runners.publisher?.tick();
+      world.clock.advance(5 * 60 * 1000);
+    }
+    expect(world.publisherReporter.kinds()).toEqual(['delivery-failing-for-an-hour']);
+    expect(stateOf(world)).toBe('active');
+  });
+});
+
+describe('time passing', () => {
+  it('reports a subscription that is still in initial copy after 24 hours, once', async () => {
+    const world = await arrange('initial-copy');
+    world.clock.advance(24 * HOUR);
+    await world.publisher.runners.publisher?.tick();
+    await world.publisher.runners.publisher?.tick();
+    expect(world.publisherReporter.kinds()).toEqual(['initial-copy-stuck']);
+    expect(stateOf(world)).toBe('initial-copy');
+  });
+
+  it('reports nothing for an active subscription with nothing to deliver', async () => {
+    const world = await arrange('active');
+    world.clock.advance(48 * HOUR);
+    await world.publisher.runners.publisher?.tick();
+    expect(world.publisherReporter.reported).toEqual([]);
+  });
+});
+
+describe('resuming', () => {
+  it.each(['none', 'initial-copy', 'active'] as const)('is refused in %s', async (state) => {
+    const world = await arrange(state);
+    const id = state === 'none' ? '6f1c2b9a-8e4d-4f30-92ab-45cd00000000' : world.subscriptionId();
+    const outcome = (await own(world).resume(id))._unsafeUnwrap();
+    expect(outcome).toBe(state === 'none' ? 'not-found' : 'not-stopped');
+    expect(stateOf(world)).toBe(state);
+  });
+
+  it('moves stopped to active and retries at once', async () => {
+    const world = await arrange('stopped');
+    await world.savePeople({ id: 'ana', name: 'Ana' });
+    expect((await own(world).resume(world.subscriptionId()))._unsafeUnwrap()).toBe('resumed');
+    await world.publisher.runners.publisher?.tick();
+    await world.subscriber.runners.subscriber?.tick();
+    expect(stored(world).acceptedUpTo).toBe(1);
+  });
+});
+
+describe('unsubscribing', () => {
+  it('has no effect when the subscription does not exist', async () => {
+    const world = await arrange('none');
+    expect(
+      (await own(world).unsubscribe('6f1c2b9a-8e4d-4f30-92ab-45cd00000000'))._unsafeUnwrap(),
+    ).toBe('not-found');
+  });
+
+  it.each(['initial-copy', 'active', 'stopped'] as const)(
+    'deletes it with what it had pending in %s',
+    async (state) => {
+      const world = await arrange(state);
+      await world.savePeople({ id: 'ana', name: 'Ana' });
+      expect((await own(world).unsubscribe(world.subscriptionId()))._unsafeUnwrap()).toBe(
+        'deleted',
+      );
+      expect(stateOf(world)).toBe('none');
+      // Its pending events no longer hold anything back from the retention.
+      world.clock.advance(8 * 24 * HOUR);
+      expect((await own(world).deleteDeliveredEvents())._unsafeUnwrap()).toBe(1);
+    },
+  );
+});
+
+describe('who may subscribe', () => {
+  it('refuses an application that is not on the list', async () => {
+    const world = createWorld({ allowList: {} });
+    const outcome = await own(world).subscribe(SUBSCRIBER, {
+      types: BOTH,
+      deliveryUrl: DELIVERY_URL,
+    });
+    expect(outcome._unsafeUnwrap()._unsafeUnwrapErr()).toEqual({
+      kind: 'not-authorized',
+      types: BOTH,
+    });
+    expect(world.publisherStore.subscriptions.size).toBe(0);
+  });
+
+  it('refuses a type the list does not give it', async () => {
+    const world = createWorld({ allowList: { [SUBSCRIBER]: [PERSON_CHANGED] } });
+    const outcome = await own(world).subscribe(SUBSCRIBER, {
+      types: BOTH,
+      deliveryUrl: DELIVERY_URL,
+    });
+    expect(outcome._unsafeUnwrap()._unsafeUnwrapErr()).toEqual({
+      kind: 'not-authorized',
+      types: [PERSON_DELETED],
+    });
+  });
+
+  it('refuses a type that is not published', async () => {
+    const world = createWorld();
+    const outcome = await own(world).subscribe(SUBSCRIBER, {
+      types: ['person.renamed.v1'],
+      deliveryUrl: DELIVERY_URL,
+    });
+    expect(outcome._unsafeUnwrap()._unsafeUnwrapErr()).toEqual({
+      kind: 'unknown-type',
+      types: ['person.renamed.v1'],
+    });
+  });
+
+  it('refuses another application access to a subscription that is not its own', async () => {
+    const world = await arrange('initial-copy');
+    const id = world.subscriptionId();
+    const publisher = own(world);
+    for (const outcome of [
+      await publisher.dumpPage('outsider-worker', {
+        subscriptionId: id,
+        type: PERSON_CHANGED,
+        cursor: null,
+        limit: 1,
+      }),
+      await publisher.activate('outsider-worker', id),
+      await publisher.unsubscribeFor('outsider-worker', id),
+    ])
+      expect(outcome._unsafeUnwrap()._unsafeUnwrapErr()).toEqual({ kind: 'not-your-subscription' });
+    expect(stateOf(world)).toBe('initial-copy');
+  });
+});

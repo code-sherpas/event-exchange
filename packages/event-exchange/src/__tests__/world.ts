@@ -1,0 +1,251 @@
+import { errAsync, okAsync, type ResultAsync } from 'neverthrow';
+import { z } from 'zod';
+import { createEventExchange, type EventExchange } from '../exchange.js';
+import type { DumpReader, EventToRecord } from '../publisher.js';
+import { handle, type HandlerFailure } from '../subscriber.js';
+import {
+  InMemoryNetwork,
+  ManualClock,
+  MemoryLeaseStore,
+  MemoryPublisherStore,
+  MemorySubscriberStore,
+  MemoryTransaction,
+  RecordingReporter,
+  testCallerIdentifier,
+  testCredentials,
+} from '../testing/index.js';
+
+/*
+ * Two applications wired through an in-memory network: a publisher of people and a
+ * subscriber that keeps a copy. Everything is real but the storage, the network and the
+ * clock, which are in memory so each cell of the state tables can be driven by hand.
+ */
+
+export const PUBLISHER = 'people-web-service';
+export const SUBSCRIBER = 'school-web-application';
+export const OUTSIDER = 'outsider-worker';
+export const PUBLISHER_URL = 'https://people.test/event-exchange';
+export const SUBSCRIBER_URL = 'https://school.test/event-exchange';
+
+export const personChanged = z.object({ id: z.string(), name: z.string() });
+export const personDeleted = z.object({ id: z.string(), version: z.number() });
+export const PERSON_CHANGED = 'person.changed.v1';
+export const PERSON_DELETED = 'person.deleted.v1';
+
+export type Person = z.infer<typeof personChanged>;
+
+/** The publisher's own data: people with their version. */
+export class People {
+  readonly byId = new Map<string, { person: Person; version: number }>();
+
+  save(transaction: MemoryTransaction, person: Person): EventToRecord {
+    const version = (this.byId.get(person.id)?.version ?? 0) + 1;
+    transaction.afterCommit(() => this.byId.set(person.id, { person, version }));
+    return { type: PERSON_CHANGED, subject: person.id, subjectVersion: version, data: person };
+  }
+
+  delete(transaction: MemoryTransaction, id: string): EventToRecord {
+    const version = (this.byId.get(id)?.version ?? 0) + 1;
+    transaction.afterCommit(() => this.byId.delete(id));
+    return { type: PERSON_DELETED, subject: id, subjectVersion: version, data: { id, version } };
+  }
+
+  readonly dump: DumpReader = ({ cursor, limit }) => {
+    const all = [...this.byId.values()].sort((a, b) => a.person.id.localeCompare(b.person.id));
+    const after = cursor === null ? all : all.filter(({ person }) => person.id > cursor);
+    const page = after.slice(0, limit);
+    const last = page[page.length - 1];
+    return okAsync({
+      items: page.map(({ person, version }) => ({
+        subject: person.id,
+        subjectVersion: version,
+        data: person,
+      })),
+      nextCursor: after.length > limit && last !== undefined ? last.person.id : null,
+    });
+  };
+}
+
+/** The subscriber's copy, with the version rule. */
+export class Copy {
+  readonly byId = new Map<string, { person: Person; version: number }>();
+  /** Versions of deletions seen, so a late change does not bring someone back. */
+  readonly applied: Array<{ type: string; subject: string; version: number }> = [];
+  /** When set, the handler fails with it. */
+  failWith: HandlerFailure | 'throw' | undefined;
+
+  private fail(): ResultAsync<void, HandlerFailure> | undefined {
+    if (this.failWith === undefined) return undefined;
+    if (this.failWith === 'throw') throw new Error('the handler exploded');
+    return errAsync(this.failWith);
+  }
+
+  readonly changed = handle<MemoryTransaction, typeof personChanged>(
+    PERSON_CHANGED,
+    personChanged,
+    (state, transaction) => {
+      const failure = this.fail();
+      if (failure !== undefined) return failure;
+      transaction.afterCommit(() => {
+        this.applied.push({
+          type: state.type,
+          subject: state.subject,
+          version: state.subjectVersion,
+        });
+        const held = this.byId.get(state.subject);
+        if (held === undefined || state.subjectVersion > held.version)
+          this.byId.set(state.subject, { person: state.data, version: state.subjectVersion });
+      });
+      return okAsync(undefined);
+    },
+  );
+
+  readonly deleted = handle<MemoryTransaction, typeof personDeleted>(
+    PERSON_DELETED,
+    personDeleted,
+    (state, transaction) => {
+      const failure = this.fail();
+      if (failure !== undefined) return failure;
+      transaction.afterCommit(() => {
+        this.applied.push({
+          type: state.type,
+          subject: state.subject,
+          version: state.subjectVersion,
+        });
+        const held = this.byId.get(state.subject);
+        if (held !== undefined && state.subjectVersion > held.version)
+          this.byId.delete(state.subject);
+      });
+      return okAsync(undefined);
+    },
+  );
+}
+
+export interface World {
+  readonly clock: ManualClock;
+  readonly network: InMemoryNetwork;
+  readonly publisherReporter: RecordingReporter;
+  readonly subscriberReporter: RecordingReporter;
+  readonly publisherStore: MemoryPublisherStore;
+  readonly subscriberStore: MemorySubscriberStore;
+  readonly people: People;
+  readonly copy: Copy;
+  readonly publisher: EventExchange<MemoryTransaction>;
+  readonly subscriber: EventExchange<MemoryTransaction>;
+  /** Saves people in one transaction of the publisher, recording their events last. */
+  savePeople(...people: Person[]): Promise<void>;
+  deletePerson(id: string): Promise<void>;
+  /** One pass of each runner, the subscriber's first: subscribe, deliver, process. */
+  pass(): Promise<void>;
+  /** Passes until nothing changes, up to `limit`. */
+  settle(limit?: number): Promise<void>;
+  subscriptionId(): string;
+}
+
+export function createWorld(
+  options: {
+    readonly allowList?: Readonly<Record<string, readonly string[]>>;
+    readonly subscribedTypes?: readonly string[];
+  } = {},
+): World {
+  const clock = new ManualClock();
+  const network = new InMemoryNetwork();
+  const publisherReporter = new RecordingReporter();
+  const subscriberReporter = new RecordingReporter();
+  const publisherStore = new MemoryPublisherStore();
+  const subscriberStore = new MemorySubscriberStore();
+  const people = new People();
+  const copy = new Copy();
+  const known = [PUBLISHER, SUBSCRIBER, OUTSIDER];
+
+  const publisher = createEventExchange<MemoryTransaction>({
+    application: PUBLISHER,
+    basePath: '/event-exchange',
+    callerIdentifier: testCallerIdentifier(known),
+    credentials: testCredentials(PUBLISHER),
+    reporter: publisherReporter,
+    leases: new MemoryLeaseStore(),
+    clock,
+    fetch: network.fetch,
+    publisher: {
+      eventTypes: [
+        { type: PERSON_CHANGED, schema: personChanged, dump: people.dump },
+        { type: PERSON_DELETED, schema: personDeleted },
+      ],
+      allowList: options.allowList ?? { [SUBSCRIBER]: [PERSON_CHANGED, PERSON_DELETED] },
+      store: publisherStore,
+    },
+  })._unsafeUnwrap();
+
+  const subscribedTypes = options.subscribedTypes ?? [PERSON_CHANGED, PERSON_DELETED];
+  const subscriber = createEventExchange<MemoryTransaction>({
+    application: SUBSCRIBER,
+    basePath: '/event-exchange',
+    callerIdentifier: testCallerIdentifier(known),
+    credentials: testCredentials(SUBSCRIBER),
+    reporter: subscriberReporter,
+    leases: new MemoryLeaseStore(),
+    clock,
+    fetch: network.fetch,
+    subscriber: {
+      baseUrl: SUBSCRIBER_URL,
+      publishers: { [PUBLISHER]: PUBLISHER_URL },
+      subscriptions: [
+        {
+          publisher: PUBLISHER,
+          eventTypes: [copy.changed, copy.deleted].filter((declared) =>
+            subscribedTypes.includes(declared.type),
+          ),
+        },
+      ],
+      store: subscriberStore,
+    },
+  })._unsafeUnwrap();
+
+  network.register(PUBLISHER_URL, publisher.handleRequest);
+  network.register(SUBSCRIBER_URL, subscriber.handleRequest);
+
+  async function inPublisherTransaction(
+    produce: (transaction: MemoryTransaction) => EventToRecord[],
+  ) {
+    const own = publisher.publisher;
+    if (own === undefined) throw new Error('no publisher');
+    const result = await publisherStore.transaction((transaction) =>
+      own.record(transaction, produce(transaction)),
+    );
+    if (result.isErr()) throw new Error(`recording failed: ${JSON.stringify(result.error)}`);
+  }
+
+  async function pass() {
+    await subscriber.runners.subscriber?.tick();
+    await publisher.runners.publisher?.tick();
+    await subscriber.runners.subscriber?.tick();
+  }
+
+  return {
+    clock,
+    network,
+    publisherReporter,
+    subscriberReporter,
+    publisherStore,
+    subscriberStore,
+    people,
+    copy,
+    publisher,
+    subscriber,
+    savePeople: (...saved) =>
+      inPublisherTransaction((transaction) =>
+        saved.map((person) => people.save(transaction, person)),
+      ),
+    deletePerson: (id) => inPublisherTransaction((transaction) => [people.delete(transaction, id)]),
+    pass,
+    async settle(limit = 10) {
+      for (let round = 0; round < limit; round++) await pass();
+    },
+    subscriptionId() {
+      const [only] = publisherStore.subscriptions.keys();
+      if (only === undefined) throw new Error('no subscription yet');
+      return only;
+    },
+  };
+}

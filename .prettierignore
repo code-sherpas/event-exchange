@@ -1,0 +1,4 @@
+dist/
+pnpm-lock.yaml
+.changeset/*.md
+AGENTS.md

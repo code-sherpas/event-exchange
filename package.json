@@ -1,0 +1,42 @@
+{
+  "name": "event-exchange-workspace",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "packageManager": "pnpm@10.33.0",
+  "scripts": {
+    "build": "pnpm -r --filter './packages/*' build",
+    "typecheck": "pnpm build && pnpm -r typecheck && tsc --noEmit -p tsconfig.json",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "test:unit": "vitest run --project unit",
+    "test:postgres": "bash scripts/with-test-postgres.sh vitest run --project postgres",
+    "test:e2e": "pnpm build && bash scripts/with-test-postgres.sh vitest run --project e2e",
+    "test": "pnpm test:unit && pnpm test:postgres && pnpm test:e2e",
+    "changeset": "changeset",
+    "release": "pnpm build && changeset publish"
+  },
+  "devDependencies": {
+    "@changesets/cli": "^2.29.0",
+    "@code-sherpas/event-exchange": "workspace:*",
+    "@code-sherpas/event-exchange-oauth2": "workspace:*",
+    "@code-sherpas/event-exchange-postgres": "workspace:*",
+    "@types/node": "^24.0.0",
+    "@types/pg": "^8.15.0",
+    "@typescript-eslint/eslint-plugin": "^8.40.0",
+    "@typescript-eslint/parser": "^8.40.0",
+    "eslint": "^9.30.0",
+    "eslint-config-prettier": "^10.1.8",
+    "jose": "^5.10.0",
+    "neverthrow": "^8.2.0",
+    "pg": "^8.16.0",
+    "prettier": "^3.6.0",
+    "typescript": "^5.9.0",
+    "vitest": "^3.2.0",
+    "zod": "^4.6.7"
+  }
+}
