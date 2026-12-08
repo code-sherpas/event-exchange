@@ -55,11 +55,11 @@ processing an event and deleting it from the inbox commit together; nothing is e
 
 ## Who classifies a failure
 
-| Where                 | Transient: retried without end                                                                                          | Permanent: 5 retries in about 30 minutes, then the queue stops                                                                                                                                         |
-| --------------------- | ----------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Delivering            | No answer, a timeout, a 5xx, 408 or 429; the credential provider not answering; the database                            | The subscriber refusing (4xx other than 401 and 408); an answer that makes no sense; the subscriber accepting nothing; credentials refused (401, or by the provider), which is also reported each time |
-| Processing            | What the handler declares transient; the database (unavailable, a write conflict)                                       | What the handler declares permanent; an event that no longer satisfies its schema; a handler that throws or whose result rejects; no handler for the type                                              |
-| Subscribing, at start | Everything is retried, refusals included, waiting 1 s doubling up to 1 h: a refusal clears once the publisher allows it | — (a refusal is reported once per streak; credentials refused, each time)                                                                                                                              |
+| Where                 | Transient: retried without end                                                                                          | Permanent: 5 retries in about 30 minutes, then the queue stops                                                                                                                                                                                                              |
+| --------------------- | ----------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Delivering            | No answer, a timeout, a 5xx, 408 or 429; the credential provider not answering; the database                            | The subscriber refusing (4xx other than 401 and 408); an answer that makes no sense; the subscriber accepting nothing; credentials refused (401, or by the provider), which is also reported each time, and whose token is forgotten so the next attempt asks for a new one |
+| Processing            | What the handler declares transient; the database (unavailable, a write conflict)                                       | What the handler declares permanent; an event that no longer satisfies its schema; a handler that throws or whose result rejects; no handler for the type                                                                                                                   |
+| Subscribing, at start | Everything is retried, refusals included, waiting 1 s doubling up to 1 h: a refusal clears once the publisher allows it | — (a refusal is reported once per streak; credentials refused, each time)                                                                                                                                                                                                   |
 
 ## Outcomes of each operation
 
@@ -89,10 +89,11 @@ processing an event and deleting it from the inbox commit together; nothing is e
 
 ## Time
 
-| Event                                                                    | Effect                           |
-| ------------------------------------------------------------------------ | -------------------------------- |
-| A queue has failed for an hour                                           | Reported once per failing streak |
-| A subscription has been in initial copy for 24 hours                     | Reported once                    |
-| An event accepted by every subscription of its type is older than 7 days | Deleted by the daily job         |
-| A token is within 5 minutes of expiring                                  | Renewed instead of used          |
-| The runner's lease expires (30 s without renewal)                        | Another instance may take it     |
+| Event                                                                    | Effect                                                                |
+| ------------------------------------------------------------------------ | --------------------------------------------------------------------- |
+| A queue has failed for an hour                                           | Reported once per failing streak                                      |
+| A subscription has been in initial copy for 24 hours                     | Reported once                                                         |
+| An event accepted by every subscription of its type is older than 7 days | Deleted by the daily job                                              |
+| A token is within 5 minutes of expiring                                  | Renewed instead of used                                               |
+| A third of the runner's lease (10 s) has gone by during a pass           | The pass renews it before its next batch, page or event               |
+| The runner's lease expires (30 s without renewal)                        | Another instance may take it; a pass that finds it lost stops at once |
