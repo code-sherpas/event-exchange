@@ -385,6 +385,32 @@ describe('the routes', () => {
     expect(answer.body.error.code).toBe('not-authorized');
   });
 
+  it('answers 500 to a page with an item that is not valid, and the publisher reports it', async () => {
+    const world = createWorld();
+    const { id } = (
+      await publisherOf(world).subscribe(SUBSCRIBER, {
+        types: [PERSON_CHANGED, PERSON_DELETED],
+        deliveryUrl: `${SUBSCRIBER_URL}/v1/deliveries`,
+      })
+    )
+      ._unsafeUnwrap()
+      ._unsafeUnwrap();
+    world.people.corrupt({ person: { id: 'ana', name: 42 }, version: 1 });
+    const answer = await call(world, `/v1/subscriptions/${id}/dump?type=${PERSON_CHANGED}`, {
+      headers: { authorization: `Bearer test-application ${SUBSCRIBER}` },
+    });
+    expect(answer).toEqual({
+      status: 500,
+      body: {
+        error: {
+          code: 'invalid-dump-item',
+          message: expect.stringMatching(/^person\.changed\.v1: subject ana: name: /),
+        },
+      },
+    });
+    expect(world.publisherReporter.kinds()).toEqual(['invalid-dump-item']);
+  });
+
   it('answers 404 to a route that does not exist and 405 to a wrong method', async () => {
     const world = createWorld();
     expect((await call(world, '/v2/subscriptions', { method: 'POST' })).status).toBe(404);

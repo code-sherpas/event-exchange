@@ -2,8 +2,10 @@ import { describe, expect, it } from 'vitest';
 import type { PublisherSubscription } from './subscriptions.js';
 import { PERMANENT_WAITS_MS } from './subscriptions.js';
 import {
+  OUTSIDER,
   PERSON_CHANGED,
   PERSON_DELETED,
+  PUBLISHER,
   SUBSCRIBER,
   SUBSCRIBER_URL,
   createWorld,
@@ -139,6 +141,153 @@ describe('asking for the initial copy', () => {
       limit: 10,
     });
     expect(page._unsafeUnwrap()._unsafeUnwrapErr()).toEqual({ kind: 'not-in-initial-copy' });
+  });
+});
+
+describe('asking for the initial copy when an item of the dump is not valid', () => {
+  /*
+   * The defect is the publisher's: its data or its dump. It reports it at once, once for each
+   * request of a page that fails on it, with the aggregate named and its content left out; the
+   * subscriber is still refused, and asks again until the item is fixed.
+   */
+  function askForTheFirstPage(world: World) {
+    return own(world).dumpPage(SUBSCRIBER, {
+      subscriptionId: world.subscriptionId(),
+      type: PERSON_CHANGED,
+      cursor: null,
+      limit: 10,
+    });
+  }
+
+  it.each([
+    [
+      'with no subject',
+      { person: { id: '', name: 'Ana' }, version: 1 },
+      { kind: 'no-subject' },
+      'empty subject',
+    ],
+    [
+      'with no positive version',
+      { person: { id: 'ana', name: 'Ana' }, version: 0 },
+      { kind: 'no-positive-version', subject: 'ana' },
+      'subject ana has no positive version',
+    ],
+    [
+      'whose data does not satisfy its schema',
+      { person: { id: 'ana', name: 42 }, version: 3 },
+      { kind: 'does-not-satisfy-schema', subject: 'ana', subjectVersion: 3 },
+      expect.stringMatching(/^subject ana: name: /),
+    ],
+  ])(
+    'refuses the page and reports an item %s once, naming it without its content',
+    async (_, corrupted, item, problem) => {
+      const world = await arrange('initial-copy');
+      world.people.corrupt(corrupted);
+      const before = stored(world);
+
+      const page = await askForTheFirstPage(world);
+
+      expect(page._unsafeUnwrapErr()).toEqual({
+        kind: 'invalid-dump-item',
+        type: PERSON_CHANGED,
+        item,
+        problem,
+      });
+      expect(world.publisherReporter.reported).toEqual([
+        {
+          kind: 'invalid-dump-item',
+          subscriptionId: before.id,
+          subscriber: SUBSCRIBER,
+          type: PERSON_CHANGED,
+          item,
+        },
+      ]);
+      expect(JSON.stringify(world.publisherReporter.reported)).not.toContain('Ana');
+      expect(stored(world)).toEqual(before);
+    },
+  );
+
+  it('reports once for a page with more than one item that is not valid', async () => {
+    const world = await arrange('initial-copy');
+    world.people.corrupt({ person: { id: 'ana', name: 1 }, version: 1 });
+    world.people.corrupt({ person: { id: 'bea', name: 2 }, version: 1 });
+    await askForTheFirstPage(world);
+    expect(world.publisherReporter.kinds()).toEqual(['invalid-dump-item']);
+  });
+
+  it('reports again each time the subscriber asks for that page again', async () => {
+    const world = await arrange('initial-copy');
+    world.people.corrupt({ person: { id: 'ana', name: 42 }, version: 1 });
+    await askForTheFirstPage(world);
+    await askForTheFirstPage(world);
+    expect(world.publisherReporter.kinds()).toEqual(['invalid-dump-item', 'invalid-dump-item']);
+  });
+
+  it('reports nothing, and serves the page, once the item is fixed', async () => {
+    const world = await arrange('initial-copy');
+    world.people.corrupt({ person: { id: 'ana', name: 42 }, version: 1 });
+    await askForTheFirstPage(world);
+    await world.savePeople({ id: 'ana', name: 'Ana' });
+    const page = await askForTheFirstPage(world);
+    expect(page._unsafeUnwrap()._unsafeUnwrap().items).toEqual([
+      { subject: 'ana', subjectVersion: 2, data: { id: 'ana', name: 'Ana' } },
+    ]);
+    expect(world.publisherReporter.kinds()).toEqual(['invalid-dump-item']);
+  });
+
+  it('reports nothing when the dump cannot be read: that is retried, not a defect of an item', async () => {
+    const world = await arrange('initial-copy');
+    world.people.readFails = true;
+    const page = await askForTheFirstPage(world);
+    expect(page._unsafeUnwrapErr()).toMatchObject({ kind: 'dump-read-failure' });
+    expect(world.publisherReporter.reported).toEqual([]);
+  });
+
+  it.each(['active', 'stopped'] as const)(
+    'reports nothing in %s: the page is refused before the dump is read',
+    async (state) => {
+      const world = await arrange(state);
+      world.people.corrupt({ person: { id: 'ana', name: 42 }, version: 1 });
+      const page = await askForTheFirstPage(world);
+      expect(page._unsafeUnwrap()._unsafeUnwrapErr()).toEqual({ kind: 'not-in-initial-copy' });
+      expect(world.publisherReporter.reported).toEqual([]);
+    },
+  );
+
+  it('reports nothing to another application asking for the page: it is refused before the dump is read', async () => {
+    const world = await arrange('initial-copy');
+    world.people.corrupt({ person: { id: 'ana', name: 42 }, version: 1 });
+    const page = await own(world).dumpPage(OUTSIDER, {
+      subscriptionId: world.subscriptionId(),
+      type: PERSON_CHANGED,
+      cursor: null,
+      limit: 10,
+    });
+    expect(page._unsafeUnwrap()._unsafeUnwrapErr()).toEqual({ kind: 'not-your-subscription' });
+    expect(world.publisherReporter.reported).toEqual([]);
+  });
+
+  it('keeps the subscriber in initial copy, with nothing copied, until the item is fixed', async () => {
+    const world = createWorld();
+    world.people.corrupt({ person: { id: 'ana', name: 42 }, version: 1 });
+    await world.pass();
+
+    expect(stateOf(world)).toBe('initial-copy');
+    expect(world.copy.byId.size).toBe(0);
+    expect(world.publisherReporter.kinds()).toEqual(['invalid-dump-item']);
+    // The subscriber is told, and retries; the defect is not its own, so it reports nothing.
+    expect(world.subscriber.subscriber?.subscribingStates().get(PUBLISHER)).toMatchObject({
+      kind: 'pending',
+      lastError: expect.stringContaining('invalid-dump-item'),
+    });
+    expect(world.subscriberReporter.reported).toEqual([]);
+
+    await world.savePeople({ id: 'ana', name: 'Ana' });
+    world.clock.advance(HOUR);
+    await world.settle();
+    expect(stateOf(world)).toBe('active');
+    expect(world.copy.byId.get('ana')).toEqual({ person: { id: 'ana', name: 'Ana' }, version: 2 });
+    expect(world.publisherReporter.kinds()).toEqual(['invalid-dump-item']);
   });
 });
 
