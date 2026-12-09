@@ -396,22 +396,31 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
     types: readonly string[],
     lease: LeaseGuard,
   ): ResultAsync<void, SubscribingFailure> {
+    function reportWhatTheReplacedOneDiscarded(
+      stored:
+        | { readonly kind: 'inserted' }
+        | {
+            readonly kind: 'replaced';
+            readonly replacedId: string;
+            readonly discarded: readonly DiscardedEvent[];
+          },
+    ): void {
+      switch (stored.kind) {
+        case 'inserted':
+          return;
+        case 'replaced':
+          reportDiscarded(
+            stored.replacedId,
+            publisher,
+            { kind: 'replaced', by: id },
+            stored.discarded,
+          );
+          return;
+      }
+    }
     return ensureLeaseHeld(lease)
       .andThen(() => store.replaceSubscription(newLocalSubscription(id, publisher, types)))
-      .map((stored) => {
-        switch (stored.kind) {
-          case 'inserted':
-            return;
-          case 'replaced':
-            reportDiscarded(
-              stored.replacedId,
-              publisher,
-              { kind: 'replaced', by: id },
-              stored.discarded,
-            );
-            return;
-        }
-      });
+      .map(reportWhatTheReplacedOneDiscarded);
   }
 
   function dumpType(
@@ -986,10 +995,10 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
             : errAsync(failure),
         )
         .andThen(() => store.deleteSubscription(id))
-        .map((deleted) => {
+        .map(function reportWhatItDiscarded(deleted): 'deleted' | 'not-found' {
           switch (deleted.kind) {
             case 'not-found':
-              return 'not-found' as const;
+              return 'not-found';
             case 'deleted':
               reportDiscarded(
                 id,
@@ -997,7 +1006,7 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
                 { kind: 'unsubscribed' },
                 deleted.discarded,
               );
-              return 'deleted' as const;
+              return 'deleted';
           }
         });
     });

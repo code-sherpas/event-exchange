@@ -91,6 +91,19 @@ async function untilProcessingStops(world: World): Promise<void> {
   }
 }
 
+/** Its database goes down at the moment the subscription is about to be replaced, once. */
+function databaseFailsWhenReplacing(world: World): void {
+  const store = world.subscriberStore;
+  const replaceSubscription = store.replaceSubscription.bind(store);
+  store.replaceSubscription = function replaceWhileTheDatabaseIsDown(subscription) {
+    store.replaceSubscription = replaceSubscription;
+    store.outage.start();
+    const failed = replaceSubscription(subscription);
+    store.outage.end();
+    return failed;
+  };
+}
+
 describe('a subscription replaced by another one for its publisher', () => {
   it.each([
     { how: 'the publisher lost it', declaration: 'takes the initial copy', inbox: 'empty' },
@@ -192,17 +205,34 @@ describe('a subscription replaced by another one for its publisher', () => {
     expect(logged.map((event) => event.type)).toEqual([PERSON_CHANGED, PERSON_DELETED]);
   });
 
-  it('discards and reports nothing when its database fails to store the new one', async () => {
+  it('discards and reports nothing when its database fails to store the new one, and does at the next pass', async () => {
     const world = await subscribedWith('with events', 'only reacts');
     const replacedId = world.subscriptionId();
     const held = unprocessed(world, replacedId);
     publisherLosesIt(world);
+    world.copy.failWith = undefined;
     world.restartSubscriber({ initialCopy: false });
-    world.subscriberStore.outage.start();
-    await world.subscriber.subscriber?.ensureSubscribed();
+    databaseFailsWhenReplacing(world);
+    (await world.subscriber.subscriber!.ensureSubscribed())._unsafeUnwrap();
     expect(discardReports(world)).toEqual([]);
-    world.subscriberStore.outage.end();
     expect(unprocessed(world, replacedId)).toEqual(held);
+    expect([...world.subscriberStore.subscriptions.keys()]).toEqual([replacedId]);
+    world.clock.advance(60_000);
+    await world.settle();
+    expect(discardReports(world)).toMatchObject([{ subscriptionId: replacedId, events: held }]);
+  });
+
+  it('discards and reports nothing while the publisher does not answer', async () => {
+    const world = await subscribedWith('with events', 'only reacts');
+    const replacedId = world.subscriptionId();
+    const held = unprocessed(world, replacedId);
+    publisherLosesIt(world);
+    world.network.takeDown(PUBLISHER_URL);
+    world.restartSubscriber({ initialCopy: false });
+    await world.settle();
+    expect(discardReports(world)).toEqual([]);
+    expect(unprocessed(world, replacedId)).toEqual(held);
+    expect([...world.subscriberStore.subscriptions.keys()]).toEqual([replacedId]);
   });
 });
 

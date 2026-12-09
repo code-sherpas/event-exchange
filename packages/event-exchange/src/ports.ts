@@ -187,8 +187,8 @@ export type ReportedFailure =
        * A subscription was replaced by another one for its publisher, or unsubscribed, with
        * events in its inbox that were never processed: they were discarded with it, so a
        * reaction never produced their effect. Reported once, after the deletion committed,
-       * and only when the inbox was not empty. It needs no alert: nothing is left stuck for a
-       * person to resume.
+       * and only when the inbox was not empty. It opens no alert: there is no condition that
+       * could clear, so an alert could never resolve itself.
        */
       readonly kind: 'unprocessed-events-discarded';
       readonly subscriptionId: string;

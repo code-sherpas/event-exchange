@@ -475,7 +475,7 @@ describe('the subscriber store', () => {
       store.oldestInboxEvent(client, id).andThen((oldest) => {
         processingStarted();
         return ResultAsync.fromSafePromise(handlerRunning).andThen(() =>
-          store.deleteInboxEvent(client, id, oldest!.position),
+          store.deleteInboxEvent(client, id, oldest?.position ?? 0),
         );
       }),
     );
@@ -490,23 +490,93 @@ describe('the subscriber store', () => {
     });
   });
 
-  it('returns as discarded every event a racing delivery stored, or the delivery finds it gone', async () => {
+  it('returns as discarded an event a delivery stored while it was being deleted', async () => {
     const { store, id } = await withSubscription();
-    const [delivered, deleted] = await Promise.all([
-      store.receiveEvents(id, [received(1), received(2)]),
-      store.deleteSubscription(id),
-    ]);
-    const outcome = deleted._unsafeUnwrap();
-    if (outcome.kind !== 'deleted') throw new Error('it was there to delete');
-    switch (delivered._unsafeUnwrap().kind) {
-      case 'received':
-        expect(outcome.discarded).toEqual(discarded(1, 2));
-        break;
-      case 'unknown-subscription':
-        expect(outcome.discarded).toEqual([]);
-        break;
-    }
+    // A delivery mid-way: it holds the subscription's row and has stored an event, not committed.
+    const delivery = await openTransaction();
+    await delivery.client.query(
+      'select id from event_exchange.subscriber_subscription where id = $1::uuid for update',
+      [id],
+    );
+    const late = received(5);
+    await delivery.client.query(
+      `insert into event_exchange.received_event
+         (subscription_id, position, id, source, type, subject, subject_version, time, traceparent, data)
+       values ($1::uuid, 5, $2::uuid, $3, $4, $5, 1, now(), $6, '{}'::jsonb)`,
+      [id, late.id, late.source, late.type, late.subject, late.traceparent],
+    );
+    const deleting = store.deleteSubscription(id);
+    await untilAQueryWaitsForALock();
+    await delivery.commit();
+    expect((await deleting)._unsafeUnwrap()).toEqual({
+      kind: 'deleted',
+      discarded: [{ ...discarded(5)[0], id: late.id }],
+    });
     expect(await inboxRows()).toBe(0);
+  });
+
+  it('does not return as discarded an event processed while it was being replaced', async () => {
+    const { store, id } = await withSubscription();
+    await store.receiveEvents(id, [received(1), received(2)]);
+    let finishProcessing: () => void = () => undefined;
+    const handlerRunning = new Promise<void>((resolve) => {
+      finishProcessing = resolve;
+    });
+    let processingStarted: () => void = () => undefined;
+    const started = new Promise<void>((resolve) => {
+      processingStarted = resolve;
+    });
+    const processing = store.transaction((client) =>
+      store.oldestInboxEvent(client, id).andThen((oldest) => {
+        processingStarted();
+        return ResultAsync.fromSafePromise(handlerRunning).andThen(() =>
+          store.deleteInboxEvent(client, id, oldest?.position ?? 0),
+        );
+      }),
+    );
+    await started;
+    const replacing = store.replaceSubscription({
+      id: randomUUID(),
+      publisher: PUBLISHER,
+      types: ['person.changed.v1'],
+      lastReceivedPosition: 0,
+      revision: 1,
+      processing: { kind: 'running', health: { kind: 'healthy' } },
+    });
+    await untilAQueryWaitsForALock();
+    finishProcessing();
+    (await processing)._unsafeUnwrap();
+    expect((await replacing)._unsafeUnwrap()).toEqual({
+      kind: 'replaced',
+      replacedId: id,
+      discarded: discarded(2),
+    });
+  });
+
+  it('keeps the subscription and its inbox when the replacement fails after deleting them', async () => {
+    const { store, id } = await withSubscription();
+    await store.receiveEvents(id, [received(1)]);
+    const otherId = randomUUID();
+    await store.replaceSubscription({
+      id: otherId,
+      publisher: 'billing-web-service',
+      types: ['invoice.issued.v1'],
+      lastReceivedPosition: 0,
+      revision: 1,
+      processing: { kind: 'running', health: { kind: 'healthy' } },
+    });
+    // Its id is already another subscription's: the insert fails after the deletes.
+    const failed = await store.replaceSubscription({
+      id: otherId,
+      publisher: PUBLISHER,
+      types: ['person.changed.v1'],
+      lastReceivedPosition: 0,
+      revision: 1,
+      processing: { kind: 'running', health: { kind: 'healthy' } },
+    });
+    expect(failed._unsafeUnwrapErr().kind).toBe('store-failure');
+    expect((await store.findSubscriptionByPublisher(PUBLISHER))._unsafeUnwrap()?.id).toBe(id);
+    expect((await store.inboxSummary(id))._unsafeUnwrap().count).toBe(1);
   });
 });
 
