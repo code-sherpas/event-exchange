@@ -385,9 +385,10 @@ package says the type carries. A handler is a thin adapter: it translates the st
 entry point of your business logic, runs in the same transaction that deletes the event from
 the inbox, and returns `transient` for a failure that fixes itself — the database, something
 from another publisher not there yet — or `permanent` for one that does not. A handler that
-throws, or whose result rejects, is permanent. The entry point applies the version rule —
-it stores the state only when `subjectVersion` is greater than the version it holds — and
-gives the same result for a repeat. States from the initial copy go through the same handler
+throws, or whose result rejects, is permanent. The entry point gives the same result for a
+repeat: one that keeps a copy applies the version rule — it stores the state only when
+`subjectVersion` is greater than the version it holds — and one that reacts checks whether the
+fact already produced its effect, as «Reacting, without a copy» says. States from the initial copy go through the same handler
 as events, with `origin.kind` set to `initial-copy`.
 
 An application can publish and subscribe at once: give `createEventExchange` both `publisher`
@@ -398,8 +399,57 @@ and `subscriber`, with the audiences and the callers of both.
 A subscription serves to keep a copy of the publisher's data — a projection — or to react, doing
 something of your own when something happens there, or both. One that only reacts needs no
 initial copy: a state that was already there when it subscribed is not a fact it was there to
-react to. Declare it with `initialCopy: false` next to `publisher` and `eventTypes`; left out,
-it is `true`:
+react to. Declare it with `initialCopy: false` next to `publisher` and `eventTypes`, and put it in
+`subscriptions` with the others; left out, it is `true`:
+
+```ts
+// src/event-exchange/billing-reactions.ts, in alexandria-web-application
+import { errAsync, type ResultAsync } from 'neverthrow';
+import {
+  handle,
+  type HandlerFailure,
+  type ReceivedState,
+  type SubscriptionDeclaration,
+} from '@code-sherpas/event-exchange';
+import { invoiceIssuedV1, type InvoiceIssuedV1 } from '@code-sherpas/billing-web-service-events';
+import { scheduleReminder, type RemindersFailure } from '../reminders/reminders.js';
+import type { Transaction } from './database.js';
+
+function toReminderFailure(failure: RemindersFailure): HandlerFailure {
+  switch (failure.kind) {
+    case 'database-unavailable':
+      return { kind: 'transient', reason: failure.message };
+    case 'invalid-invoice':
+      return { kind: 'permanent', reason: failure.message };
+  }
+}
+
+// The entry point schedules one reminder per invoice, so a repeat changes nothing, and
+// decides what a reminder for an invoice issued long ago still means.
+function remindOfIssuedInvoice(
+  state: ReceivedState<InvoiceIssuedV1>,
+  transaction: Transaction,
+): ResultAsync<void, HandlerFailure> {
+  switch (state.origin.kind) {
+    case 'event':
+      return scheduleReminder(transaction, {
+        id: state.data.id,
+        dueOn: state.data.dueOn,
+        issuedAt: state.origin.time,
+      }).mapErr(toReminderFailure);
+    case 'initial-copy':
+      // Declared without the initial copy: reaching this fails loudly instead of reacting
+      // to a state as if it had just happened.
+      return errAsync({ kind: 'permanent', reason: 'a reaction received the initial copy' });
+  }
+}
+
+export const billingReactions: SubscriptionDeclaration<Transaction> = {
+  publisher: 'billing-web-service',
+  eventTypes: [handle('invoice.issued.v1', invoiceIssuedV1, remindOfIssuedInvoice)],
+  initialCopy: false,
+};
+```
 
 - it is registered and activated at once, without reading the current state: its handlers never
   receive a state with `origin.kind` set to `initial-copy`, and they receive every event

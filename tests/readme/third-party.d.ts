@@ -51,3 +51,13 @@ declare module '@code-sherpas/identity-web-service-events' {
   export const userChangedV1: StandardSchemaV1<unknown, UserChangedV1>;
   export const userDeletedV1: StandardSchemaV1<unknown, UserDeletedV1>;
 }
+
+declare module '@code-sherpas/billing-web-service-events' {
+  import type { StandardSchemaV1 } from '@code-sherpas/event-exchange';
+
+  export interface InvoiceIssuedV1 {
+    readonly id: string;
+    readonly dueOn: string;
+  }
+  export const invoiceIssuedV1: StandardSchemaV1<unknown, InvoiceIssuedV1>;
+}
