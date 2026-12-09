@@ -379,6 +379,9 @@ const whereReported: { readonly [Kind in ReportedFailure['kind']]: readonly Row[
       },
     },
   ],
+  // Reported by `nodeListener`, whose cells, a reporter that throws or rejects included, are
+  // in http/node.test.ts.
+  'request-failed': [],
 };
 
 const cells = Object.entries(whereReported).flatMap(function cellsOf([kind, rowsOfKind]) {

@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
 import { Result, ResultAsync, err, ok } from 'neverthrow';
 import type { FailureReporter, ReportedFailure } from '../ports.js';
+import { report, standardErrorReporter } from '../reporting.js';
 import type { ErrorBody } from './routes.js';
 import type { RequestHandler } from './server.js';
 
@@ -155,62 +156,6 @@ function writeFailure(response: ServerResponse): void {
   });
 }
 
-/**
- * Where a failure goes when the application hands in no reporter, or its reporter fails:
- * the process's standard error, which every host keeps. A failure nobody recovers from is
- * reported whether or not anyone opted in.
- */
-function reportToStandardError(failure: ReportedFailure, reporterFailure?: unknown): void {
-  if (reporterFailure === undefined) console.error('event-exchange:', failure);
-  else console.error('event-exchange: the failure reporter failed on', failure, reporterFailure);
-}
-
-const standardErrorReporter: FailureReporter = { report: reportToStandardError };
-
-function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
-  return (
-    typeof value === 'object' &&
-    value !== null &&
-    typeof (value as { then?: unknown }).then === 'function'
-  );
-}
-
-/** The reporter threw, or the promise it returned rejected. */
-type ReporterFailure = { readonly kind: 'reporter-failed'; readonly cause: unknown };
-
-function reporterFailed(cause: unknown): ReporterFailure {
-  return { kind: 'reporter-failed', cause };
-}
-
-const callReporter = Result.fromThrowable(
-  (reporter: FailureReporter, failure: ReportedFailure): unknown =>
-    // `report` is declared to return nothing, but an `async` one returns a promise.
-    (reporter.report as (failure: ReportedFailure) => unknown)(failure),
-  reporterFailed,
-);
-
-function handOver(reporter: FailureReporter, failure: ReportedFailure): void {
-  const called = callReporter(reporter, failure);
-  if (called.isErr()) {
-    reportToStandardError(failure, called.error.cause);
-    return;
-  }
-  if (!isPromiseLike(called.value)) return;
-  void ResultAsync.fromPromise(Promise.resolve(called.value), reporterFailed).orElse(
-    function reporterRejected(rejected) {
-      reportToStandardError(failure, rejected.cause);
-      return ok(undefined);
-    },
-  );
-}
-
-/**
- * Hands the failure to the reporter. A reporter that throws, or returns a promise that
- * rejects, does not bring the process down: what it failed on goes to standard error. Not
- * even standard error failing escapes it.
- */
-const reportSafely = Result.fromThrowable(handOver, reporterFailed);
-
 /** What is reported: where the request was going and why it failed, never its body. */
 function requestFailed(
   method: string,
@@ -267,8 +212,8 @@ export function toNodeListener(
         function answerAndReport(failure) {
           const headersSent = response.headersSent;
           writeFailure(response);
-          // Whatever happens while reporting, it has already been answered and is dropped.
-          void reportSafely(reporter, requestFailed(method, target, failure, headersSent));
+          // It has already been answered: `report` hands it over and never fails.
+          report(reporter, requestFailed(method, target, failure, headersSent));
         },
       );
   };
