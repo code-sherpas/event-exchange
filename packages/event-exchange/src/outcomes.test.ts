@@ -429,6 +429,7 @@ describe('retention', () => {
     { retention: 'one hour', retentionMs: 60 * 60 * 1000, periodMs: 60 * 60 * 1000 },
     { retention: 'one millisecond, the shortest', retentionMs: 1, periodMs: 1 },
     { retention: '90 days', retentionMs: 90 * DAY, periodMs: 90 * DAY },
+    { retention: '3,650 days, the longest', retentionMs: 3650 * DAY, periodMs: 3650 * DAY },
   ])(
     'with a retention of $retention, deletes an event accepted by every subscriber just after it and not before, and never one still pending',
     async ({ retentionMs, periodMs }) => {
@@ -456,8 +457,17 @@ describe('retention', () => {
     },
   );
 
-  it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1])(
-    'refuses a retention of %s milliseconds, which is not a positive whole number',
+  it.each([
+    0,
+    -1,
+    1.5,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    3650 * DAY + 1,
+    Number.MAX_SAFE_INTEGER,
+    Number.MAX_SAFE_INTEGER + 1,
+  ])(
+    'refuses a retention of %s milliseconds, which is not a positive whole number up to 3,650 days',
     (retentionMs) => {
       const created = createEventExchange<MemoryTransaction>({
         application: PUBLISHER,

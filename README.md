@@ -241,10 +241,12 @@ yet is never deleted, however old. That period is two things at once:
   unsubscribed takes its events with it: from then on the publisher's log is the only place
   their data is, until the retention deletes them;
 - **how long the personal data events carry lives in the log**, after the change that recorded
-  it. That is why the default is no longer: lengthen it only knowing that.
+  it. There is no business maximum: raising `retentionMs` keeps that personal data longer, and
+  the daily job can add up to a day to whatever is chosen.
 
-A value that is not a positive whole number of milliseconds makes `createEventExchange` fail
-with `invalid-configuration`.
+A value that is not a positive whole number of milliseconds up to `MAX_RETENTION_MS` — 3,650
+days, a technical bound that keeps the cutoff a valid date, not a business one — makes
+`createEventExchange` fail with `invalid-configuration`.
 
 A `dump` reads the current state of every aggregate of its type, a page at a time, ordered by
 a cursor of your choice: `null` asks for the first page, and a `nextCursor` of `null` says
