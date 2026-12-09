@@ -174,7 +174,7 @@ describe('asking for the initial copy when an item of the dump is not valid', ()
     ],
     [
       'whose data does not satisfy its schema',
-      { person: { id: 'ana', name: 42 }, version: 3 },
+      { person: { id: 'ana', name: ['Ana Secret'] }, version: 3 },
       { kind: 'does-not-satisfy-schema', subject: 'ana', subjectVersion: 3 },
       expect.stringMatching(/^subject ana: name: /),
     ],
@@ -202,7 +202,7 @@ describe('asking for the initial copy when an item of the dump is not valid', ()
           item,
         },
       ]);
-      expect(JSON.stringify(world.publisherReporter.reported)).not.toContain('Ana');
+      expect(JSON.stringify(world.publisherReporter.reported)).not.toContain('Secret');
       expect(stored(world)).toEqual(before);
     },
   );
@@ -240,6 +240,62 @@ describe('asking for the initial copy when an item of the dump is not valid', ()
     world.people.readFails = true;
     const page = await askForTheFirstPage(world);
     expect(page._unsafeUnwrapErr()).toMatchObject({ kind: 'dump-read-failure' });
+    expect(world.publisherReporter.reported).toEqual([]);
+  });
+
+  it.each([
+    [
+      'when the subscription does not exist',
+      { subscriptionId: '6f1c2b9a-8e4d-4f30-92ab-45cd00000000' },
+      { kind: 'subscription-not-found' },
+    ],
+    [
+      'for a type outside the subscription',
+      { type: 'person.renamed.v1' },
+      { kind: 'type-not-in-subscription', type: 'person.renamed.v1' },
+    ],
+    [
+      'for a limit outside 1 to 500',
+      { limit: 501 },
+      { kind: 'invalid-request', problem: 'the limit is not between 1 and 500' },
+    ],
+  ])(
+    'reports nothing %s: the page is refused before the dump is read',
+    async (_, asked, refusal) => {
+      const world = await arrange('initial-copy');
+      world.people.corrupt({ person: { id: 'ana', name: 42 }, version: 1 });
+      const page = await own(world).dumpPage(SUBSCRIBER, {
+        subscriptionId: world.subscriptionId(),
+        type: PERSON_CHANGED,
+        cursor: null,
+        limit: 10,
+        ...asked,
+      });
+      expect(page._unsafeUnwrap()._unsafeUnwrapErr()).toEqual(refusal);
+      expect(world.publisherReporter.reported).toEqual([]);
+    },
+  );
+
+  it('reports nothing to a subscriber taken off the list: it is refused before the dump is read', async () => {
+    const world = await arrange('initial-copy');
+    const subscription = stored(world);
+    // It holds a type the publisher's list does not give it, as once the list is narrowed.
+    world.publisherStore.subscriptions.set(subscription.id, {
+      ...subscription,
+      types: [PERSON_CHANGED, PERSON_DELETED, 'person.renamed.v1'],
+    });
+    world.people.corrupt({ person: { id: 'ana', name: 42 }, version: 1 });
+    const page = await askForTheFirstPage(world);
+    expect(page._unsafeUnwrap()._unsafeUnwrapErr()).toMatchObject({ kind: 'not-authorized' });
+    expect(world.publisherReporter.reported).toEqual([]);
+  });
+
+  it('reports nothing when the database does not answer: the subscriber retries', async () => {
+    const world = await arrange('initial-copy');
+    world.people.corrupt({ person: { id: 'ana', name: 42 }, version: 1 });
+    world.publisherStore.outage.start();
+    const page = await askForTheFirstPage(world);
+    expect(page._unsafeUnwrapErr()).toMatchObject({ kind: 'store-failure' });
     expect(world.publisherReporter.reported).toEqual([]);
   });
 
