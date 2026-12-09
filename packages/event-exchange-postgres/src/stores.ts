@@ -1,6 +1,7 @@
 import { ResultAsync, okAsync } from 'neverthrow';
 import type {
   DiscardedEvent,
+  DiscardedInbox,
   EventToAppend,
   InboxSummary,
   LeaseStore,
@@ -60,10 +61,6 @@ function toDiscardedEvent(row: Row): DiscardedEvent {
     subject: String(row['subject']),
     position: toNumber(row['position']),
   };
-}
-
-function byPosition(a: DiscardedEvent, b: DiscardedEvent): number {
-  return a.position - b.position;
 }
 
 function toHealth(row: Row): QueueHealth {
@@ -415,28 +412,41 @@ export function createPostgresSubscriberStore<Transaction>(
   }
 
   /**
-   * Deletes a subscription whose row the caller has locked, and its inbox, returning the
-   * events the inbox held, in order of position. An event being processed holds its row:
-   * this waits for it, and does not return it once it was processed.
+   * Deletes a subscription whose row the caller has locked, and its inbox, returning how many
+   * events the inbox held and the first `namedAtMost` in order of position: only those leave
+   * the database, however many there were. An event being processed holds its row: this waits
+   * for it, and does not count it once it was processed.
    */
   function deleteWithInbox(
     executor: SqlExecutor,
     id: string,
+    namedAtMost: number,
     operation: string,
-  ): ResultAsync<readonly DiscardedEvent[], StoreFailure> {
+  ): ResultAsync<DiscardedInbox, StoreFailure> {
     return run(
       executor,
       operation,
-      `delete from event_exchange.received_event where subscription_id = $1::uuid
-       returning source, type, id, subject, position`,
-      [id],
+      `with deleted as (
+         delete from event_exchange.received_event where subscription_id = $1::uuid
+         returning source, type, id, subject, position
+       )
+       select (select count(*) from deleted) as total, named.*
+       from (select 1) as always
+       left join lateral (
+         select source, type, id, subject, position from deleted order by position limit $2
+       ) as named on true
+       order by named.position`,
+      [id, namedAtMost],
     ).andThen((rows) =>
       run(
         executor,
         operation,
         'delete from event_exchange.subscriber_subscription where id = $1::uuid',
         [id],
-      ).map(() => rows.map(toDiscardedEvent).sort(byPosition)),
+      ).map((): DiscardedInbox => ({
+        count: toNumber(rows[0]?.['total'] ?? 0),
+        first: rows.filter((row) => row['position'] !== null).map(toDiscardedEvent),
+      })),
     );
   }
 
@@ -454,7 +464,7 @@ export function createPostgresSubscriberStore<Transaction>(
       ).andThen((rows) => mapRows(operation, rows, toSubscriberSubscription));
     },
 
-    replaceSubscription(subscription) {
+    replaceSubscription(subscription, namedAtMost) {
       return transaction((opened) => {
         const executor = database.within(opened);
         return run(
@@ -468,7 +478,7 @@ export function createPostgresSubscriberStore<Transaction>(
             const existing = rows[0];
             if (existing === undefined) return okAsync({ kind: 'inserted' as const });
             const replacedId = String(existing['id']);
-            return deleteWithInbox(executor, replacedId, 'replace a subscription').map(
+            return deleteWithInbox(executor, replacedId, namedAtMost, 'replace a subscription').map(
               (discarded) => ({ kind: 'replaced' as const, replacedId, discarded }),
             );
           })
@@ -512,7 +522,7 @@ export function createPostgresSubscriberStore<Transaction>(
       });
     },
 
-    deleteSubscription(id) {
+    deleteSubscription(id, namedAtMost) {
       const operation = 'delete a subscription';
       return transaction((opened) => {
         const executor = database.within(opened);
@@ -525,7 +535,7 @@ export function createPostgresSubscriberStore<Transaction>(
         ).andThen((rows) =>
           rows.length === 0
             ? okAsync({ kind: 'not-found' as const })
-            : deleteWithInbox(executor, id, operation).map((discarded) => ({
+            : deleteWithInbox(executor, id, namedAtMost, operation).map((discarded) => ({
                 kind: 'deleted' as const,
                 discarded,
               })),

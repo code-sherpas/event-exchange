@@ -167,7 +167,8 @@ there.
 **Invariants.** What is reported is exactly what was deleted: reading the inbox and deleting it
 happen in one transaction that holds the subscription's row, as receiving does, so nothing
 arrives in between, and an event being processed at that moment is waited for and, once
-processed, not reported. The report is made only after that transaction commits. Under an
+processed, not reported. Only the count and the first 1,000 leave the database, however many
+were deleted. The report is made only after that transaction commits. Under an
 isolation level above read committed, that wait ends instead in a write conflict, which the
 caller retries. If the deletion commits and its answer is lost — the connection drops at that
 moment — the events are gone and nothing reports them; running `unsubscribe` again finds nothing

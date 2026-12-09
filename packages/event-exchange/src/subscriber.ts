@@ -5,7 +5,7 @@ import type {
   CallFailure,
   Clock,
   DiscardCause,
-  DiscardedEvent,
+  DiscardedInbox,
   FailureReporter,
   InboxSummary,
   LeaseGuard,
@@ -376,17 +376,17 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
     subscriptionId: string,
     publisher: string,
     cause: DiscardCause,
-    discarded: readonly DiscardedEvent[],
+    discarded: DiscardedInbox,
   ): void {
-    if (discarded.length === 0) return;
+    if (discarded.count === 0) return;
     reporter.report({
       kind: 'unprocessed-events-discarded',
       subscriptionId,
       publisher,
       cause,
-      count: discarded.length,
-      events: discarded.slice(0, MAX_DISCARDED_EVENTS_REPORTED),
-      truncated: discarded.length > MAX_DISCARDED_EVENTS_REPORTED,
+      count: discarded.count,
+      events: discarded.first,
+      truncated: discarded.count > discarded.first.length,
     });
   }
 
@@ -408,7 +408,7 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
         | {
             readonly kind: 'replaced';
             readonly replacedId: string;
-            readonly discarded: readonly DiscardedEvent[];
+            readonly discarded: DiscardedInbox;
           },
     ): void {
       switch (stored.kind) {
@@ -425,7 +425,12 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
       }
     }
     return ensureLeaseHeld(lease)
-      .andThen(() => store.replaceSubscription(newLocalSubscription(id, publisher, types)))
+      .andThen(() =>
+        store.replaceSubscription(
+          newLocalSubscription(id, publisher, types),
+          MAX_DISCARDED_EVENTS_REPORTED,
+        ),
+      )
       .map(reportWhatTheReplacedOneDiscarded);
   }
 
@@ -1000,7 +1005,7 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
             ? okAsync('not-found')
             : errAsync(failure),
         )
-        .andThen(() => store.deleteSubscription(id))
+        .andThen(() => store.deleteSubscription(id, MAX_DISCARDED_EVENTS_REPORTED))
         .map(function reportWhatItDiscarded(deleted): 'deleted' | 'not-found' {
           switch (deleted.kind) {
             case 'not-found':

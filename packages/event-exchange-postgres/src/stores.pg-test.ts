@@ -289,14 +289,17 @@ describe('the subscriber store', () => {
     const store = createPostgresSubscriberStore(db.database);
     const id = randomUUID();
     (
-      await store.replaceSubscription({
-        id,
-        publisher: PUBLISHER,
-        types: ['person.changed.v1'],
-        lastReceivedPosition: 0,
-        revision: 1,
-        processing: { kind: 'running', health: { kind: 'healthy' } },
-      })
+      await store.replaceSubscription(
+        {
+          id,
+          publisher: PUBLISHER,
+          types: ['person.changed.v1'],
+          lastReceivedPosition: 0,
+          revision: 1,
+          processing: { kind: 'running', health: { kind: 'healthy' } },
+        },
+        NAMED,
+      )
     )._unsafeUnwrap();
     return { store, id };
   }
@@ -370,6 +373,13 @@ describe('the subscriber store', () => {
     });
   });
 
+  /** Enough for every test but the one about the cap. */
+  const NAMED = 1000;
+
+  function inbox(count: number, first: readonly unknown[]) {
+    return { count, first };
+  }
+
   function discarded(...positionsHeld: number[]) {
     return positionsHeld.map((position) => {
       const { type, subject } = received(position);
@@ -386,31 +396,50 @@ describe('the subscriber store', () => {
     const { store, id } = await withSubscription();
     const batch = [received(1), received(2)];
     await store.receiveEvents(id, batch);
-    expect((await store.deleteSubscription(id))._unsafeUnwrap()).toEqual({
+    expect((await store.deleteSubscription(id, NAMED))._unsafeUnwrap()).toEqual({
       kind: 'deleted',
-      discarded: batch.map(({ id: eventId, type, subject, position }) => ({
-        publisher: PUBLISHER,
-        type,
-        id: eventId,
-        subject,
-        position,
-      })),
+      discarded: inbox(
+        2,
+        batch.map(({ id: eventId, type, subject, position }) => ({
+          publisher: PUBLISHER,
+          type,
+          id: eventId,
+          subject,
+          position,
+        })),
+      ),
     });
     expect(await inboxRows()).toBe(0);
     expect((await store.findSubscriptionById(id))._unsafeUnwrap()).toBeUndefined();
   });
 
+  it('counts every event it deletes and names only the first, in order of position, whatever order they were stored in', async () => {
+    const { store, id } = await withSubscription();
+    for (const position of [5, 3, 4, 1, 2]) {
+      const event = received(position);
+      await db.pool.query(
+        `insert into event_exchange.received_event
+           (subscription_id, position, id, source, type, subject, subject_version, time, traceparent, data)
+         values ($1::uuid, $2::bigint, $3::uuid, $4, $5, $6, 1, now(), $7, '{}'::jsonb)`,
+        [id, position, event.id, event.source, event.type, event.subject, event.traceparent],
+      );
+    }
+    const deleted = (await store.deleteSubscription(id, 3))._unsafeUnwrap();
+    expect(deleted).toEqual({ kind: 'deleted', discarded: inbox(5, discarded(1, 2, 3)) });
+    expect(await inboxRows()).toBe(0);
+  });
+
   it('deletes a subscription with an empty inbox, returning nothing discarded', async () => {
     const { store, id } = await withSubscription();
-    expect((await store.deleteSubscription(id))._unsafeUnwrap()).toEqual({
+    expect((await store.deleteSubscription(id, NAMED))._unsafeUnwrap()).toEqual({
       kind: 'deleted',
-      discarded: [],
+      discarded: { count: 0, first: [] },
     });
   });
 
   it('answers that a subscription it does not have is not found, when deleting it', async () => {
     const store = createPostgresSubscriberStore(db.database);
-    expect((await store.deleteSubscription(randomUUID()))._unsafeUnwrap()).toEqual({
+    expect((await store.deleteSubscription(randomUUID(), NAMED))._unsafeUnwrap()).toEqual({
       kind: 'not-found',
     });
   });
@@ -418,28 +447,34 @@ describe('the subscriber store', () => {
   it('replaces the subscription for the publisher with its inbox, returning what it held', async () => {
     const { store, id } = await withSubscription();
     await store.receiveEvents(id, [received(3), received(4)]);
-    const other = await store.replaceSubscription({
-      id: randomUUID(),
-      publisher: 'billing-web-service',
-      types: ['invoice.issued.v1'],
-      lastReceivedPosition: 0,
-      revision: 1,
-      processing: { kind: 'running', health: { kind: 'healthy' } },
-    });
+    const other = await store.replaceSubscription(
+      {
+        id: randomUUID(),
+        publisher: 'billing-web-service',
+        types: ['invoice.issued.v1'],
+        lastReceivedPosition: 0,
+        revision: 1,
+        processing: { kind: 'running', health: { kind: 'healthy' } },
+      },
+      NAMED,
+    );
     expect(other._unsafeUnwrap()).toEqual({ kind: 'inserted' });
     const newId = randomUUID();
-    const replaced = await store.replaceSubscription({
-      id: newId,
-      publisher: PUBLISHER,
-      types: ['person.changed.v1'],
-      lastReceivedPosition: 0,
-      revision: 1,
-      processing: { kind: 'running', health: { kind: 'healthy' } },
-    });
+    const replaced = await store.replaceSubscription(
+      {
+        id: newId,
+        publisher: PUBLISHER,
+        types: ['person.changed.v1'],
+        lastReceivedPosition: 0,
+        revision: 1,
+        processing: { kind: 'running', health: { kind: 'healthy' } },
+      },
+      NAMED,
+    );
     expect(replaced._unsafeUnwrap()).toEqual({
       kind: 'replaced',
       replacedId: id,
-      discarded: discarded(3, 4),
+      discarded: inbox(2, discarded(3, 4)),
     });
     expect(await inboxRows()).toBe(0);
     expect((await store.findSubscriptionByPublisher(PUBLISHER))._unsafeUnwrap()?.id).toBe(newId);
@@ -480,13 +515,13 @@ describe('the subscriber store', () => {
       }),
     );
     await started;
-    const deleting = store.deleteSubscription(id);
+    const deleting = store.deleteSubscription(id, NAMED);
     await untilAQueryWaitsForALock();
     finishProcessing();
     (await processing)._unsafeUnwrap();
     expect((await deleting)._unsafeUnwrap()).toEqual({
       kind: 'deleted',
-      discarded: discarded(2),
+      discarded: inbox(1, discarded(2)),
     });
   });
 
@@ -505,12 +540,12 @@ describe('the subscriber store', () => {
        values ($1::uuid, 5, $2::uuid, $3, $4, $5, 1, now(), $6, '{}'::jsonb)`,
       [id, late.id, late.source, late.type, late.subject, late.traceparent],
     );
-    const deleting = store.deleteSubscription(id);
+    const deleting = store.deleteSubscription(id, NAMED);
     await untilAQueryWaitsForALock();
     await delivery.commit();
     expect((await deleting)._unsafeUnwrap()).toEqual({
       kind: 'deleted',
-      discarded: [{ ...discarded(5)[0], id: late.id }],
+      discarded: inbox(1, [{ ...discarded(5)[0], id: late.id }]),
     });
     expect(await inboxRows()).toBe(0);
   });
@@ -535,21 +570,24 @@ describe('the subscriber store', () => {
       }),
     );
     await started;
-    const replacing = store.replaceSubscription({
-      id: randomUUID(),
-      publisher: PUBLISHER,
-      types: ['person.changed.v1'],
-      lastReceivedPosition: 0,
-      revision: 1,
-      processing: { kind: 'running', health: { kind: 'healthy' } },
-    });
+    const replacing = store.replaceSubscription(
+      {
+        id: randomUUID(),
+        publisher: PUBLISHER,
+        types: ['person.changed.v1'],
+        lastReceivedPosition: 0,
+        revision: 1,
+        processing: { kind: 'running', health: { kind: 'healthy' } },
+      },
+      NAMED,
+    );
     await untilAQueryWaitsForALock();
     finishProcessing();
     (await processing)._unsafeUnwrap();
     expect((await replacing)._unsafeUnwrap()).toEqual({
       kind: 'replaced',
       replacedId: id,
-      discarded: discarded(2),
+      discarded: inbox(1, discarded(2)),
     });
   });
 
@@ -557,23 +595,29 @@ describe('the subscriber store', () => {
     const { store, id } = await withSubscription();
     await store.receiveEvents(id, [received(1)]);
     const otherId = randomUUID();
-    await store.replaceSubscription({
-      id: otherId,
-      publisher: 'billing-web-service',
-      types: ['invoice.issued.v1'],
-      lastReceivedPosition: 0,
-      revision: 1,
-      processing: { kind: 'running', health: { kind: 'healthy' } },
-    });
+    await store.replaceSubscription(
+      {
+        id: otherId,
+        publisher: 'billing-web-service',
+        types: ['invoice.issued.v1'],
+        lastReceivedPosition: 0,
+        revision: 1,
+        processing: { kind: 'running', health: { kind: 'healthy' } },
+      },
+      NAMED,
+    );
     // Its id is already another subscription's: the insert fails after the deletes.
-    const failed = await store.replaceSubscription({
-      id: otherId,
-      publisher: PUBLISHER,
-      types: ['person.changed.v1'],
-      lastReceivedPosition: 0,
-      revision: 1,
-      processing: { kind: 'running', health: { kind: 'healthy' } },
-    });
+    const failed = await store.replaceSubscription(
+      {
+        id: otherId,
+        publisher: PUBLISHER,
+        types: ['person.changed.v1'],
+        lastReceivedPosition: 0,
+        revision: 1,
+        processing: { kind: 'running', health: { kind: 'healthy' } },
+      },
+      NAMED,
+    );
     expect(failed._unsafeUnwrapErr().kind).toBe('store-failure');
     expect((await store.findSubscriptionByPublisher(PUBLISHER))._unsafeUnwrap()?.id).toBe(id);
     expect((await store.inboxSummary(id))._unsafeUnwrap().count).toBe(1);

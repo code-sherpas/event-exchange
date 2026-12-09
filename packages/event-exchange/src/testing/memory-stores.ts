@@ -2,6 +2,7 @@ import { ResultAsync, errAsync, okAsync } from 'neverthrow';
 import type { LoggedEvent } from '../events.js';
 import type {
   DiscardedEvent,
+  DiscardedInbox,
   EventToAppend,
   InboxSummary,
   LeaseStore,
@@ -217,7 +218,7 @@ export class MemorySubscriberStore implements SubscriberStore<MemoryTransaction>
     return this.outage.guard('list subscriptions', () => [...this.subscriptions.values()]);
   }
 
-  replaceSubscription(subscription: SubscriberSubscription) {
+  replaceSubscription(subscription: SubscriberSubscription, namedAtMost: number) {
     return this.outage.guard(
       'replace a subscription',
       ():
@@ -225,27 +226,33 @@ export class MemorySubscriberStore implements SubscriberStore<MemoryTransaction>
         | {
             readonly kind: 'replaced';
             readonly replacedId: string;
-            readonly discarded: readonly DiscardedEvent[];
+            readonly discarded: DiscardedInbox;
           } => {
         const replaced = [...this.subscriptions.values()].find(
           (existing) => existing.publisher === subscription.publisher,
         );
-        const discarded = replaced === undefined ? [] : this.removeWithInbox(replaced.id);
+        if (replaced === undefined) {
+          this.subscriptions.set(subscription.id, subscription);
+          this.inboxes.set(subscription.id, []);
+          return { kind: 'inserted' };
+        }
+        const discarded = this.removeWithInbox(replaced.id, namedAtMost);
         this.subscriptions.set(subscription.id, subscription);
         this.inboxes.set(subscription.id, []);
-        return replaced === undefined
-          ? { kind: 'inserted' }
-          : { kind: 'replaced', replacedId: replaced.id, discarded };
+        return { kind: 'replaced', replacedId: replaced.id, discarded };
       },
     );
   }
 
-  /** Deletes the subscription and its inbox, returning what the inbox held. */
-  private removeWithInbox(id: string): readonly DiscardedEvent[] {
+  /** Deletes the subscription and its inbox: how many it held, and the first in order of position. */
+  private removeWithInbox(id: string, namedAtMost: number): DiscardedInbox {
     const inbox = this.inboxes.get(id) ?? [];
     this.inboxes.delete(id);
     this.subscriptions.delete(id);
-    return [...inbox].sort(byPosition).map(toDiscardedEvent);
+    return {
+      count: inbox.length,
+      first: [...inbox].sort(byPosition).slice(0, namedAtMost).map(toDiscardedEvent),
+    };
   }
 
   saveSubscription(subscription: SubscriberSubscription) {
@@ -262,14 +269,14 @@ export class MemorySubscriberStore implements SubscriberStore<MemoryTransaction>
     });
   }
 
-  deleteSubscription(id: string) {
+  deleteSubscription(id: string, namedAtMost: number) {
     return this.outage.guard(
       'delete a subscription',
       ():
-        | { readonly kind: 'deleted'; readonly discarded: readonly DiscardedEvent[] }
+        | { readonly kind: 'deleted'; readonly discarded: DiscardedInbox }
         | { readonly kind: 'not-found' } =>
         this.subscriptions.has(id)
-          ? { kind: 'deleted', discarded: this.removeWithInbox(id) }
+          ? { kind: 'deleted', discarded: this.removeWithInbox(id, namedAtMost) }
           : { kind: 'not-found' },
     );
   }
