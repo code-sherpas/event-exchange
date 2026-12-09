@@ -171,6 +171,11 @@ export interface Subscriber {
 }
 
 const DEFAULT_DUMP_PAGE_SIZE = 100;
+/**
+ * The most discarded events an `unprocessed-events-discarded` report names, the first in order
+ * of position; its `count` is always the whole number. Decided by David on 2026-12-09.
+ */
+export const MAX_DISCARDED_EVENTS_REPORTED = 1000;
 /** Events processed from one inbox in one pass. */
 const MAX_EVENTS_PER_PASS = 200;
 
@@ -380,7 +385,8 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
       publisher,
       cause,
       count: discarded.length,
-      events: discarded,
+      events: discarded.slice(0, MAX_DISCARDED_EVENTS_REPORTED),
+      truncated: discarded.length > MAX_DISCARDED_EVENTS_REPORTED,
     });
   }
 

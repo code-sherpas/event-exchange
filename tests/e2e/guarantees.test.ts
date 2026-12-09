@@ -292,6 +292,7 @@ describe('subscribing', () => {
           subject: row.subject,
           position: Number(row.position),
         })),
+        truncated: false,
       },
     ]);
     for (const [application, table] of [

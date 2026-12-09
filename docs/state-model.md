@@ -137,8 +137,15 @@ What that inbox had received and not processed is deleted with it and, once that
 committed, reported once to the application's `FailureReporter`, as
 `unprocessed-events-discarded`, with how many events and which: each one's publisher, type, id,
 subject and position, in order of position, never its data. Those events are neither processed
-first nor kept, and the replacement is not refused. Every event of the inbox is named in the one
-report, however many there are.
+first nor kept, and the replacement is not refused. Decided by David on 2026-12-09 as well: the
+report names at most the first `MAX_DISCARDED_EVENTS_REPORTED` (1,000) in order of position;
+`count` is always the whole number, and `truncated` says whether the list names fewer.
+
+| How many it held | What the report names                                   |
+| ---------------- | ------------------------------------------------------- |
+| None             | No report                                               |
+| 1 to 1,000       | Every one; `count` is how many; `truncated: false`      |
+| More than 1,000  | The first 1,000; `count` is how many; `truncated: true` |
 
 | Its inbox ↓ / what happens →        | Replaced by another subscription for its publisher                                                     | Unsubscribed (from the command line, or `unsubscribe`)                                                                                                       |
 | ----------------------------------- | ------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -153,8 +160,9 @@ condition that could clear: the subscription that replaced it, or none, goes on 
 above say, and nothing the library holds stays wrong. The report is the only trace of what was
 lost. A reaction whose effect must still happen is repaired by hand, in the application's own
 domain, from the events it names. Their data is no longer in the subscriber; the publisher keeps
-an event in its log until every subscription of its type has accepted it and it is 7 days old,
-so for at most about that long it can still be read there.
+an event in its log until every subscription of its type has accepted it and it is older than the
+publisher's retention (30 days by default), so for at most about that long it can still be read
+there.
 
 **Invariants.** What is reported is exactly what was deleted: reading the inbox and deleting it
 happen in one transaction that holds the subscription's row, as receiving does, so nothing
