@@ -117,7 +117,8 @@ function failed(failure: StoreFailure | CallFailure): CommandLineOutcome {
   }
 }
 
-type Change = 'resumed' | 'deleted' | 'not-found' | 'not-stopped' | 'changed-meanwhile';
+type Change =
+  'resumed' | 'deleted' | 'not-found' | 'not-stopped' | 'not-authorized' | 'changed-meanwhile';
 
 function reportChange(id: string, change: Change, done: string): CommandLineOutcome {
   switch (change) {
@@ -128,6 +129,11 @@ function reportChange(id: string, change: Change, done: string): CommandLineOutc
       return { exitCode: 1, output: `${id}: there is no such subscription here` };
     case 'not-stopped':
       return { exitCode: 1, output: `${id}: it is not stopped, so there is nothing to resume` };
+    case 'not-authorized':
+      return {
+        exitCode: 1,
+        output: `${id}: the subscriber is not on the allow list for these types; add it back first`,
+      };
     case 'changed-meanwhile':
       return {
         exitCode: 1,

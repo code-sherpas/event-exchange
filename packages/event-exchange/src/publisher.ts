@@ -108,6 +108,7 @@ export type OwnSubscriptionRefusal =
 
 export type DumpRefusal =
   | OwnSubscriptionRefusal
+  | { readonly kind: 'not-authorized'; readonly types: readonly string[] }
   | { readonly kind: 'not-in-initial-copy' }
   | { readonly kind: 'type-not-in-subscription'; readonly type: string }
   | { readonly kind: 'invalid-request'; readonly problem: string };
@@ -116,7 +117,10 @@ export type DumpFailure =
   | DumpReadFailure
   | { readonly kind: 'invalid-dump-item'; readonly type: string; readonly problem: string };
 
-export type ActivateRefusal = OwnSubscriptionRefusal | { readonly kind: 'subscription-stopped' };
+export type ActivateRefusal =
+  | OwnSubscriptionRefusal
+  | { readonly kind: 'not-authorized'; readonly types: readonly string[] }
+  | { readonly kind: 'subscription-stopped' };
 
 export interface PublisherSubscriptionReport {
   readonly subscription: PublisherSubscription;
@@ -172,7 +176,10 @@ export interface Publisher<Transaction> {
   status(): ResultAsync<readonly PublisherSubscriptionReport[], StoreFailure>;
   resume(
     id: string,
-  ): ResultAsync<'resumed' | 'not-found' | 'not-stopped' | 'changed-meanwhile', StoreFailure>;
+  ): ResultAsync<
+    'resumed' | 'not-found' | 'not-stopped' | 'not-authorized' | 'changed-meanwhile',
+    StoreFailure
+  >;
   unsubscribe(id: string): ResultAsync<'deleted' | 'not-found', StoreFailure>;
 }
 
@@ -268,6 +275,12 @@ function buildPublisher<Transaction>(config: PublisherConfig<Transaction>): Publ
       .map(() => {
         for (const listener of listeners) listener();
       });
+  }
+
+  /** The types of `types` that the allow list no longer gives `subscriber`. */
+  function unauthorizedTypes(subscriber: string, types: readonly string[]): readonly string[] {
+    const allowed = new Set(config.allowList[subscriber] ?? []);
+    return types.filter((type) => !allowed.has(type));
   }
 
   function ownSubscription(
@@ -416,6 +429,9 @@ function buildPublisher<Transaction>(config: PublisherConfig<Transaction>): Publ
       (owned): ResultAsync<Result<DumpPage, DumpRefusal>, StoreFailure | DumpFailure> => {
         if (owned.isErr()) return okAsync(err(owned.error));
         const subscription = owned.value;
+        const unauthorized = unauthorizedTypes(caller, subscription.types);
+        if (unauthorized.length > 0)
+          return okAsync(err({ kind: 'not-authorized', types: unauthorized }));
         if (subscription.status.kind !== 'initial-copy')
           return okAsync(err({ kind: 'not-in-initial-copy' }));
         if (!subscription.types.includes(request.type))
@@ -441,6 +457,9 @@ function buildPublisher<Transaction>(config: PublisherConfig<Transaction>): Publ
       (owned): ResultAsync<Result<void, ActivateRefusal>, StoreFailure> => {
         if (owned.isErr()) return okAsync(err(owned.error));
         const subscription = owned.value;
+        const unauthorized = unauthorizedTypes(caller, subscription.types);
+        if (unauthorized.length > 0)
+          return okAsync(err({ kind: 'not-authorized', types: unauthorized }));
         switch (subscription.status.kind) {
           case 'active':
             return okAsync(ok(undefined));
@@ -612,6 +631,25 @@ function buildPublisher<Transaction>(config: PublisherConfig<Transaction>): Publ
         );
       }
       case 'active': {
+        // Taken off the list: nothing more is delivered until it is back and resumed.
+        const unauthorized = unauthorizedTypes(subscription.subscriber, subscription.types);
+        if (unauthorized.length > 0)
+          return save({
+            ...subscription,
+            status: {
+              kind: 'stopped',
+              stoppedAt: now,
+              lastError: `${subscription.subscriber} is no longer authorized to receive: ${unauthorized.join(', ')}`,
+            },
+          }).map((saved) => {
+            if (saved)
+              reporter.report({
+                kind: 'subscriber-no-longer-authorized',
+                subscriptionId: subscription.id,
+                subscriber: subscription.subscriber,
+                types: unauthorized,
+              });
+          });
         const { health } = subscription.status;
         if (longFailureDue(health, now) && health.kind === 'retrying') {
           return save({
@@ -665,10 +703,15 @@ function buildPublisher<Transaction>(config: PublisherConfig<Transaction>): Publ
 
   function resume(
     id: string,
-  ): ResultAsync<'resumed' | 'not-found' | 'not-stopped' | 'changed-meanwhile', StoreFailure> {
+  ): ResultAsync<
+    'resumed' | 'not-found' | 'not-stopped' | 'not-authorized' | 'changed-meanwhile',
+    StoreFailure
+  > {
     return store.findSubscriptionById(id).andThen((subscription) => {
       if (subscription === undefined) return okAsync('not-found' as const);
       if (subscription.status.kind !== 'stopped') return okAsync('not-stopped' as const);
+      if (unauthorizedTypes(subscription.subscriber, subscription.types).length > 0)
+        return okAsync('not-authorized' as const);
       return store
         .saveSubscription({
           ...subscription,

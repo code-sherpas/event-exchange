@@ -117,6 +117,13 @@ export type ReportedFailure =
       readonly lastError: string;
     }
   | {
+      /** The publisher's allow list no longer gives the subscriber these types: delivery stopped. */
+      readonly kind: 'subscriber-no-longer-authorized';
+      readonly subscriptionId: string;
+      readonly subscriber: string;
+      readonly types: readonly string[];
+    }
+  | {
       readonly kind: 'credentials-rejected';
       readonly towards: string;
       readonly message: string;

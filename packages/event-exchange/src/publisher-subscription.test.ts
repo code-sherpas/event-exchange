@@ -388,3 +388,86 @@ describe('who may subscribe', () => {
     expect(stateOf(world)).toBe('initial-copy');
   });
 });
+
+describe('the subscriber is taken off the allow list (David, 2026-12-09)', () => {
+  function delisted(world: World, allowList: Record<string, readonly string[]>) {
+    delete allowList[SUBSCRIBER];
+    return world;
+  }
+
+  async function arrangeOnList(state: 'initial-copy' | 'active' | 'stopped') {
+    const allowList: Record<string, readonly string[]> = { [SUBSCRIBER]: BOTH };
+    const world = createWorld({ allowList });
+    await own(world).subscribe(SUBSCRIBER, { types: BOTH, deliveryUrl: DELIVERY_URL });
+    if (state !== 'initial-copy') await own(world).activate(SUBSCRIBER, world.subscriptionId());
+    if (state === 'stopped') {
+      const subscription = stored(world);
+      world.publisherStore.subscriptions.set(subscription.id, {
+        ...subscription,
+        revision: subscription.revision + 1,
+        status: { kind: 'stopped', stoppedAt: world.clock.now(), lastError: 'refused' },
+      });
+    }
+    return { world, allowList };
+  }
+
+  it('stops an active subscription at the next pass, delivers nothing, and reports it', async () => {
+    const { world, allowList } = await arrangeOnList('active');
+    await world.savePeople({ id: 'ana', name: 'Ana' });
+    delisted(world, allowList);
+    await world.publisher.runners.publisher?.tick();
+    expect(stored(world).status).toMatchObject({
+      kind: 'stopped',
+      lastError: expect.stringContaining('no longer authorized'),
+    });
+    expect(world.network.requests.filter((request) => request.url.endsWith('/deliveries'))).toEqual(
+      [],
+    );
+    expect(world.publisherReporter.reported).toEqual([
+      expect.objectContaining({ kind: 'subscriber-no-longer-authorized', types: BOTH }),
+    ]);
+  });
+
+  it('refuses the initial copy and the activation, and leaves it in initial copy', async () => {
+    const { world, allowList } = await arrangeOnList('initial-copy');
+    delisted(world, allowList);
+    const id = world.subscriptionId();
+    const page = await own(world).dumpPage(SUBSCRIBER, {
+      subscriptionId: id,
+      type: PERSON_CHANGED,
+      cursor: null,
+      limit: 10,
+    });
+    expect(page._unsafeUnwrap()._unsafeUnwrapErr()).toMatchObject({ kind: 'not-authorized' });
+    const activated = await own(world).activate(SUBSCRIBER, id);
+    expect(activated._unsafeUnwrap()._unsafeUnwrapErr()).toMatchObject({ kind: 'not-authorized' });
+    expect(stateOf(world)).toBe('initial-copy');
+  });
+
+  it('keeps a stopped subscription stopped, and refuses to resume it while it is off the list', async () => {
+    const { world, allowList } = await arrangeOnList('stopped');
+    delisted(world, allowList);
+    await world.publisher.runners.publisher?.tick();
+    expect((await own(world).resume(world.subscriptionId()))._unsafeUnwrap()).toBe(
+      'not-authorized',
+    );
+    expect(stateOf(world)).toBe('stopped');
+    expect(world.publisherReporter.reported).toEqual([]);
+  });
+
+  it('is resumed by hand once it is back on the list, and catches up without skipping anything', async () => {
+    const allowList: Record<string, readonly string[]> = { [SUBSCRIBER]: BOTH };
+    const world = createWorld({ allowList });
+    await world.settle();
+    delete allowList[SUBSCRIBER];
+    await world.savePeople({ id: 'ana', name: 'Ana' });
+    await world.settle();
+    expect(world.copy.byId.size).toBe(0);
+    allowList[SUBSCRIBER] = BOTH;
+    await world.settle();
+    expect(stateOf(world)).toBe('stopped');
+    expect((await own(world).resume(world.subscriptionId()))._unsafeUnwrap()).toBe('resumed');
+    await world.settle();
+    expect(world.copy.byId.has('ana')).toBe(true);
+  });
+});

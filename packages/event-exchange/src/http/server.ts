@@ -79,6 +79,12 @@ function dumpRefusal(refusal: DumpRefusal): Response {
     case 'subscription-not-found':
     case 'not-your-subscription':
       return ownSubscriptionRefusal(refusal);
+    case 'not-authorized':
+      return refuse(
+        403,
+        refusal.kind,
+        `no longer authorized to receive: ${refusal.types.join(', ')}`,
+      );
     case 'not-in-initial-copy':
       return refuse(
         409,
@@ -108,6 +114,12 @@ function activateRefusal(refusal: ActivateRefusal): Response {
     case 'subscription-not-found':
     case 'not-your-subscription':
       return ownSubscriptionRefusal(refusal);
+    case 'not-authorized':
+      return refuse(
+        403,
+        refusal.kind,
+        `no longer authorized to receive: ${refusal.types.join(', ')}`,
+      );
     case 'subscription-stopped':
       return refuse(409, refusal.kind, 'the subscription is stopped');
   }

@@ -284,6 +284,39 @@ describe('subscribing', () => {
   });
 });
 
+describe('taking a subscriber off the allow list (David, 2026-12-09)', () => {
+  it('stops delivering to it, reports it, and resumes by hand once it is back on the list', async () => {
+    const before = await people({ [SCHOOL]: ALL });
+    const school = await copier(before);
+    await settle(school, before);
+    // The publisher deploys without the school on its list: same database, same address.
+    await before.exchange.stop();
+    const without = await startPeople(
+      { issuer, clock },
+      { allowList: {}, db: before.db, http: before.http },
+    );
+    without.audiences[SCHOOL] = school.baseUrl;
+    await without.savePeople([{ id: 'ana', name: 'Ana' }]);
+    await settle(without, school);
+    expect(await school.copy()).toEqual([]);
+    expect(without.reporter.kinds()).toEqual(['subscriber-no-longer-authorized']);
+    const id = (await without.db.pool.query('select id from event_exchange.publisher_subscription'))
+      .rows[0].id;
+    expect(await without.exchange.commandLine(['resume', id])).toMatchObject({ exitCode: 1 });
+    // And deploys again with the school back on it.
+    await without.exchange.stop();
+    const back = await startPeople(
+      { issuer, clock },
+      { allowList: { [SCHOOL]: ALL }, db: before.db, http: before.http },
+    );
+    back.audiences[SCHOOL] = school.baseUrl;
+    running.push(back);
+    expect(await back.exchange.commandLine(['resume', id])).toMatchObject({ exitCode: 0 });
+    await settle(back, school);
+    expect(await school.copy()).toEqual([{ id: 'ana', name: 'Ana', version: 1 }]);
+  });
+});
+
 describe('two instances of one publisher', () => {
   it('never deliver at the same time', async () => {
     const first = await people();
