@@ -12,7 +12,7 @@ import {
 } from './__tests__/world.js';
 
 /*
- * «Replacing or unsubscribing a subscription with an inbox», in docs/state-model.md: a
+ * «Replacing or unsubscribing a subscription with its inbox, in its subscriber», in docs/state-model.md: a
  * subscription stored in the place of another one for the same publisher, or unsubscribed,
  * takes its inbox with it. What that inbox had not processed is reported once, as
  * `unprocessed-events-discarded`, and then it is gone. An empty inbox reports nothing.
@@ -76,10 +76,13 @@ function publisherHasAnother(world: World): void {
 function databaseFailsWhenDeleting(world: World): void {
   const store = world.subscriberStore;
   const deleteSubscription = store.deleteSubscription.bind(store);
-  store.deleteSubscription = function deleteWhileTheDatabaseIsDown(subscriptionId: string) {
+  store.deleteSubscription = function deleteWhileTheDatabaseIsDown(
+    subscriptionId: string,
+    namedAtMost: number,
+  ) {
     store.deleteSubscription = deleteSubscription;
     store.outage.start();
-    const failed = deleteSubscription(subscriptionId);
+    const failed = deleteSubscription(subscriptionId, namedAtMost);
     store.outage.end();
     return failed;
   };
@@ -97,10 +100,10 @@ async function untilProcessingStops(world: World): Promise<void> {
 function databaseFailsWhenReplacing(world: World): void {
   const store = world.subscriberStore;
   const replaceSubscription = store.replaceSubscription.bind(store);
-  store.replaceSubscription = function replaceWhileTheDatabaseIsDown(subscription) {
+  store.replaceSubscription = function replaceWhileTheDatabaseIsDown(subscription, namedAtMost) {
     store.replaceSubscription = replaceSubscription;
     store.outage.start();
-    const failed = replaceSubscription(subscription);
+    const failed = replaceSubscription(subscription, namedAtMost);
     store.outage.end();
     return failed;
   };
@@ -313,13 +316,13 @@ describe('a subscription unsubscribed', () => {
     expect(discardReports(world)).toEqual([]);
   });
 
+  it('caps the list at 1,000, as David decided', () => {
+    expect(MAX_DISCARDED_EVENTS_REPORTED).toBe(1000);
+  });
+
   it.each([
-    { held: MAX_DISCARDED_EVENTS_REPORTED, named: MAX_DISCARDED_EVENTS_REPORTED, truncated: false },
-    {
-      held: MAX_DISCARDED_EVENTS_REPORTED + 1,
-      named: MAX_DISCARDED_EVENTS_REPORTED,
-      truncated: true,
-    },
+    { held: 1000, named: 1000, truncated: false },
+    { held: 1001, named: 1000, truncated: true },
   ])(
     'names at most the first $named of $held events in order, with the whole count, truncated $truncated',
     async ({ held, named, truncated }) => {

@@ -212,14 +212,17 @@ describe('the initial copy converges on the latest state', () => {
       deliveryUrl: `${SUBSCRIBER_URL}/v1/deliveries`,
     });
     const id = subscribed._unsafeUnwrap()._unsafeUnwrap().id;
-    world.subscriberStore.replaceSubscription({
-      id,
-      publisher: PUBLISHER,
-      types: [PERSON_CHANGED, PERSON_DELETED],
-      lastReceivedPosition: 0,
-      revision: 1,
-      processing: { kind: 'running', health: { kind: 'healthy' } },
-    });
+    world.subscriberStore.replaceSubscription(
+      {
+        id,
+        publisher: PUBLISHER,
+        types: [PERSON_CHANGED, PERSON_DELETED],
+        lastReceivedPosition: 0,
+        revision: 1,
+        processing: { kind: 'running', health: { kind: 'healthy' } },
+      },
+      0,
+    );
     await betweenPages();
     // The subscriber's own pass then dumps, activates and is delivered to.
     await world.settle();

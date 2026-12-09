@@ -212,6 +212,12 @@ export type DiscardCause =
   /** It was unsubscribed. */
   | { readonly kind: 'unsubscribed' };
 
+/** What a deleted inbox held: how many events, and the first of them in order of position. */
+export interface DiscardedInbox {
+  readonly count: number;
+  readonly first: readonly DiscardedEvent[];
+}
+
 /** An event a subscription had received and not processed: which one, never its data. */
 export interface DiscardedEvent {
   readonly publisher: string;
@@ -296,27 +302,32 @@ export interface SubscriberStore<Transaction> {
   listSubscriptions(): ResultAsync<readonly SubscriberSubscription[], StoreFailure>;
   /**
    * Inserts it, replacing whatever this publisher had, with its inbox, in one transaction.
-   * Returns what it replaced and the events that inbox still held, so they are not lost
-   * unseen: nothing can be received into it between reading them and deleting them.
+   * Returns what it replaced and what that inbox still held — how many, and the first
+   * `namedAtMost` in order of position — so they are not lost unseen: nothing can be
+   * received into it between reading them and deleting them.
    */
-  replaceSubscription(subscription: SubscriberSubscription): ResultAsync<
+  replaceSubscription(
+    subscription: SubscriberSubscription,
+    namedAtMost: number,
+  ): ResultAsync<
     | { readonly kind: 'inserted' }
     | {
         readonly kind: 'replaced';
         readonly replacedId: string;
-        readonly discarded: readonly DiscardedEvent[];
+        readonly discarded: DiscardedInbox;
       },
     StoreFailure
   >;
   saveSubscription(subscription: SubscriberSubscription): ResultAsync<SaveOutcome, StoreFailure>;
   /**
-   * Deletes it with its inbox, in one transaction, returning the events that inbox still
-   * held, in order of position.
+   * Deletes it with its inbox, in one transaction, returning what that inbox still held: how
+   * many, and the first `namedAtMost` in order of position.
    */
   deleteSubscription(
     id: string,
+    namedAtMost: number,
   ): ResultAsync<
-    | { readonly kind: 'deleted'; readonly discarded: readonly DiscardedEvent[] }
+    | { readonly kind: 'deleted'; readonly discarded: DiscardedInbox }
     | { readonly kind: 'not-found' },
     StoreFailure
   >;

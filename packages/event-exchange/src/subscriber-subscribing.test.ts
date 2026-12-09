@@ -55,14 +55,17 @@ async function registerAtPublisher(world: World): Promise<string> {
 
 /** The subscriber stored it too, and then stopped before activating. */
 function storeLocally(world: World, id: string): void {
-  world.subscriberStore.replaceSubscription({
-    id,
-    publisher: PUBLISHER,
-    types: [PERSON_CHANGED, PERSON_DELETED],
-    lastReceivedPosition: 0,
-    revision: 1,
-    processing: { kind: 'running', health: { kind: 'healthy' } },
-  });
+  world.subscriberStore.replaceSubscription(
+    {
+      id,
+      publisher: PUBLISHER,
+      types: [PERSON_CHANGED, PERSON_DELETED],
+      lastReceivedPosition: 0,
+      revision: 1,
+      processing: { kind: 'running', health: { kind: 'healthy' } },
+    },
+    0,
+  );
 }
 
 /** A lease held for the first `questions` it is asked, and lost after. */
