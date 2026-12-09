@@ -433,11 +433,16 @@ is still arriving resets it: the publisher would see a broken connection — tra
 for hours — instead of the 413. So when a route answers before reading the whole body,
 `nodeListener` lets the rest arrive and drops it, keeping none of it, and only then sends the
 answer, with `Connection: close`. It lets at most four times `maxRequestBodyBytes` arrive in
-all, and never less than 64 MiB (`DEFAULT_MAX_DISCARDED_BODY_BYTES`, what `toNodeListener` lets
-arrive on its own): about half a second at 1 Gbit/s, five at 100 Mbit/s. A larger body is not
-read to its end: the answer goes at once and the connection is closed behind it, so its sender
-may see the connection broken instead of the 413. With `handleRequest`, the server that hands
-it the `Request` — Next.js, a platform — decides what happens to a body left unread.
+all, and never less than 64 MiB, what `toNodeListener` lets arrive on its own — about half a
+second at 1 Gbit/s, five at 100 Mbit/s — and it waits for the rest at most 15 seconds, what a
+publisher waits for an answer. A larger body, or one whose rest takes longer, is not waited
+for: the answer goes at once and the connection is closed behind it, so its sender may see the
+connection broken instead of the 413 — and a publisher whose delivery takes longer than its own
+15 seconds to send gives up before any answer, also as a broken connection. Either way the
+queue keeps retrying it as transient, with «fetch failed» as its last error. When a handler
+fails with the body unread, its 500 goes at once with `Connection: close`, without waiting for
+the rest: both a 500 and a broken connection are retried. With `handleRequest`, the server that
+hands it the `Request` — Next.js, a platform — decides what happens to a body left unread.
 
 #### Reacting, without a copy
 

@@ -55,7 +55,7 @@ export {
   type HttpClientConfig,
   type HttpPublisherClientConfig,
 } from './http/client.js';
-export { DEFAULT_MAX_DISCARDED_BODY_BYTES, toNodeListener } from './http/node.js';
+export { toNodeListener } from './http/node.js';
 export { PROTOCOL_VERSION, joinUrl, routes } from './http/routes.js';
 export {
   MAX_BATCH_SIZE,
