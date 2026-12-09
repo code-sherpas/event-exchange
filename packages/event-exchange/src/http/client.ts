@@ -50,8 +50,17 @@ function errorOf(body: unknown): { readonly code: string; readonly message: stri
  * Both ways a call fails come out as one `CallFailure`: the other side answered with a
  * refusal, or it did not answer.
  */
+/**
+ * The applications whose credential this client forgot since its last answered call. A
+ * refused credential is forgotten once: if the new one is refused too, the problem is the
+ * configuration, and asking the provider for another on every retry would only spend its
+ * quota.
+ */
+type ForgottenSinceLastSuccess = Set<string>;
+
 function call(
   config: HttpClientConfig,
+  forgotten: ForgottenSinceLastSuccess,
   target: string,
   url: string,
   init: { readonly method: string; readonly body?: unknown },
@@ -85,7 +94,10 @@ function call(
       ),
     )
     .andThen((answer): ResultAsync<Answer, CallFailure> => {
-      if (answer.status >= 200 && answer.status < 300) return okAsync(answer);
+      if (answer.status >= 200 && answer.status < 300) {
+        forgotten.delete(target);
+        return okAsync(answer);
+      }
       const { code, message } = errorOf(answer.body);
       if (answer.status === 401) {
         const rejected = errAsync<Answer, CallFailure>({
@@ -95,9 +107,10 @@ function call(
         // Only a refusal a new token can fix forgets the stored one. Asking for a token on
         // every refusal of a misconfiguration — an unknown application, another audience —
         // would spend the provider's monthly quota on retries that cannot succeed.
-        return TOKEN_REFUSALS_A_NEW_TOKEN_FIXES.includes(code)
-          ? config.credentials.forget(target).andThen(() => rejected)
-          : rejected;
+        if (!TOKEN_REFUSALS_A_NEW_TOKEN_FIXES.includes(code) || forgotten.has(target))
+          return rejected;
+        forgotten.add(target);
+        return config.credentials.forget(target).andThen(() => rejected);
       }
       if (answer.status >= 500 || answer.status === 429 || answer.status === 408)
         return errAsync({
@@ -137,6 +150,7 @@ export interface HttpPublisherClientConfig extends HttpClientConfig {
 }
 
 export function createHttpPublisherClient(config: HttpPublisherClientConfig): PublisherClient {
+  const forgotten: ForgottenSinceLastSuccess = new Set();
   function baseOf(publisher: string): ResultAsync<string, CallFailure> {
     const base = config.publishers[publisher];
     return base === undefined
@@ -153,7 +167,7 @@ export function createHttpPublisherClient(config: HttpPublisherClientConfig): Pu
     subscribe(publisher, request) {
       return baseOf(publisher)
         .andThen((base) =>
-          call(config, publisher, joinUrl(base, routes.subscriptions), {
+          call(config, forgotten, publisher, joinUrl(base, routes.subscriptions), {
             method: 'POST',
             body: { types: request.types, deliveryUrl: request.deliveryUrl },
           }),
@@ -168,7 +182,7 @@ export function createHttpPublisherClient(config: HttpPublisherClientConfig): Pu
     unsubscribe(publisher, subscriptionId) {
       return baseOf(publisher)
         .andThen((base) =>
-          call(config, publisher, joinUrl(base, routes.subscription(subscriptionId)), {
+          call(config, forgotten, publisher, joinUrl(base, routes.subscription(subscriptionId)), {
             method: 'DELETE',
           }),
         )
@@ -186,6 +200,7 @@ export function createHttpPublisherClient(config: HttpPublisherClientConfig): Pu
           if (request.cursor !== null) query.set('cursor', request.cursor);
           return call(
             config,
+            forgotten,
             publisher,
             `${joinUrl(base, routes.dump(request.subscriptionId))}?${query}`,
             {
@@ -206,7 +221,7 @@ export function createHttpPublisherClient(config: HttpPublisherClientConfig): Pu
     activate(publisher, subscriptionId) {
       return baseOf(publisher)
         .andThen((base) =>
-          call(config, publisher, joinUrl(base, routes.activate(subscriptionId)), {
+          call(config, forgotten, publisher, joinUrl(base, routes.activate(subscriptionId)), {
             method: 'POST',
           }),
         )
@@ -216,9 +231,10 @@ export function createHttpPublisherClient(config: HttpPublisherClientConfig): Pu
 }
 
 export function createHttpSubscriberClient(config: HttpClientConfig): SubscriberClient {
+  const forgotten: ForgottenSinceLastSuccess = new Set();
   return {
     deliver(target, batch) {
-      return call(config, target.subscriber, target.deliveryUrl, {
+      return call(config, forgotten, target.subscriber, target.deliveryUrl, {
         method: 'POST',
         body: { subscription: batch.subscriptionId, events: batch.events },
       }).andThen(({ body }) => {

@@ -248,7 +248,8 @@ in code is requested again at the next start, so unsubscribing and restarting re
 
 The library reports to your `FailureReporter` what needs a person: a queue that stopped (in the
 application where it stopped), a subscriber taken off the allow list (delivery to it stops until
-it is back on the list and someone resumes it), a queue failing for an hour, a subscription in initial copy for
+it is back on the list and someone resumes it), — an application taken off the list for good is also unsubscribed
+(`unsubscribe <id>`), or the log keeps every event it has not accepted — a queue failing for an hour, a subscription in initial copy for
 24 hours, a subscription refused at start, credentials refused, and a runner whose database has
 been down for an hour. A retry that recovers is never reported.
 
