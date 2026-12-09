@@ -131,9 +131,15 @@ it is in `README.md`; the transition tables and every operation's outcomes are i
   `docs/release-setup.md`.
 - **The three packages share one version, always**: `.changeset/config.json` puts them in one
   `fixed` group. Changesets 2 bumps a peer dependent to a major whenever the core leaves its
-  peer range, and a fixed group spreads that major to all three — which is how 0.1.0 of the
-  core was released with 1.0.0 of the other two. So the peer range of the core covers the whole
-  of 0.x (`workspace:>=0.1.0 <1.0.0`), and
-  `onlyUpdatePeerDependentsWhenOutOfRange` keeps a minor of the core from bumping them to a
-  major. A deliberate 1.0.0 moves that range to `<2.0.0` in the same change.
+  peer range — that is how the first release came out as 0.1.0 of the core and 1.0.0 of the
+  other two, when there was no group yet — and with a group, that major would carry all three
+  to 1.0.0. So the peer range of the core covers the whole of 0.x
+  (`workspace:>=0.1.0 <1.0.0`), and `onlyUpdatePeerDependentsWhenOutOfRange` keeps a minor of
+  the core from forcing a major. That option is experimental and a patch of `@changesets/cli`
+  can rename it: when it is upgraded, run `changeset version` on a copy with a minor of the
+  core and check that the three stay on 0.x.
+- **1.0.0 can never be published for `-postgres` and `-oauth2`**: they were published and
+  unpublished, and npm refuses a version once unpublished. The first deliberate major of the
+  group therefore skips to 2.0.0, and in the same change the peer range moves to
+  `workspace:>=2.0.0 <3.0.0`.
 - **Push with `git push`; `main` changes only through the merge queue.**
