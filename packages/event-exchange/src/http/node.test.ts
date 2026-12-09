@@ -266,7 +266,10 @@ describe('a handler that fails instead of answering', () => {
       listener(request, response);
     });
 
-    await sendRaw(port, UNKNOWN_ROUTE);
+    const cut = await sendRaw(port, UNKNOWN_ROUTE);
+    // The status line that had gone stays the only one: no 500 and no body follow it.
+    expect(cut.status).toBe(200);
+    expect(cut.body).not.toContain('internal-error');
     expect(reporter.reported).toEqual([
       expect.objectContaining({ kind: 'request-failed', headersSent: true, cause: thrown }),
     ]);
@@ -300,7 +303,12 @@ describe('a handler that fails instead of answering', () => {
         cause: expect.any(Error),
       },
     ]);
-    expect(JSON.stringify(reporter.reported)).not.toContain('personal@example.test');
+    const cause =
+      reporter.reported[0]?.kind === 'request-failed' ? reporter.reported[0].cause : undefined;
+    expect(cause).toBeInstanceOf(Error);
+    expect(String((cause as Error).message)).not.toContain('personal@example.test');
+    expect(String((cause as Error).message)).not.toContain('bad header name');
+    expect(String((cause as Error).stack)).not.toContain('personal@example.test');
   });
 });
 
