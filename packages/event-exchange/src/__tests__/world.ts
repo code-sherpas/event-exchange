@@ -2,6 +2,7 @@ import { errAsync, okAsync, type ResultAsync } from 'neverthrow';
 import { z } from 'zod';
 import { createEventExchange, type EventExchange } from '../exchange.js';
 import type { DumpReader, EventToRecord } from '../publisher.js';
+import type { ReportedFailure } from '../ports.js';
 import { handle, type HandlerFailure } from '../subscriber.js';
 import {
   InMemoryNetwork,
@@ -33,6 +34,40 @@ export const PERSON_CHANGED = 'person.changed.v1';
 export const PERSON_DELETED = 'person.deleted.v1';
 
 export type Person = z.infer<typeof personChanged>;
+
+/** What error tracking threw, or rejected with, when it failed. */
+export const REPORTER_THREW = new Error('error tracking is down');
+export const REPORTER_REJECTED = new Error('error tracking rejected the failure');
+
+/** Error tracking that is down: records what it is handed, then throws. */
+export class ThrowingReporter extends RecordingReporter {
+  override report(failure: ReportedFailure): void {
+    super.report(failure);
+    throw REPORTER_THREW;
+  }
+}
+
+/** Error tracking whose `report` is `async`: records what it is handed, then rejects. */
+export class RejectingReporter extends RecordingReporter {
+  override async report(failure: ReportedFailure): Promise<void> {
+    super.report(failure);
+    throw REPORTER_REJECTED;
+  }
+}
+
+/** How the applications' error tracking behaves: it records, or it fails after recording. */
+export type ErrorTracking = 'records' | 'throws' | 'rejects';
+
+function reporterThat(errorTracking: ErrorTracking): RecordingReporter {
+  switch (errorTracking) {
+    case 'records':
+      return new RecordingReporter();
+    case 'throws':
+      return new ThrowingReporter();
+    case 'rejects':
+      return new RejectingReporter();
+  }
+}
 
 /** The publisher's own data: people with their version. */
 export class People {
@@ -168,12 +203,14 @@ export function createWorld(
     readonly subscribedTypes?: readonly string[];
     /** The subscriber's declaration: left out, it takes the initial copy. */
     readonly initialCopy?: boolean;
+    /** Both applications' error tracking: left out, it records. */
+    readonly errorTracking?: ErrorTracking;
   } = {},
 ): World {
   const clock = new ManualClock();
   const network = new InMemoryNetwork();
-  const publisherReporter = new RecordingReporter();
-  const subscriberReporter = new RecordingReporter();
+  const publisherReporter = reporterThat(options.errorTracking ?? 'records');
+  const subscriberReporter = reporterThat(options.errorTracking ?? 'records');
   const publisherStore = new MemoryPublisherStore();
   const subscriberStore = new MemorySubscriberStore();
   const people = new People();
