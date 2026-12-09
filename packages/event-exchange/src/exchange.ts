@@ -43,6 +43,15 @@ export interface EventExchangeConfig<Transaction> {
     readonly allowList: Readonly<Record<string, readonly string[]>>;
     /** Only for tests and local development: accept subscribers over plain HTTP. */
     readonly allowHttpDeliveryUrls?: boolean;
+    /**
+     * How long, in milliseconds, an event is kept once every subscription of its type has
+     * accepted it, counted from when it was recorded. 30 days when left out
+     * (`DEFAULT_RETENTION_MS`). It is how long the content of an event a subscriber discarded can
+     * still be recovered from the log, and how long the personal data events carry lives there.
+     * Anything but a positive whole number makes `createEventExchange` fail with
+     * `invalid-configuration`.
+     */
+    readonly retentionMs?: number;
     readonly store: PublisherStore<Transaction>;
   };
   readonly subscriber?: {
@@ -126,6 +135,9 @@ export function createEventExchange<Transaction>(
       ...(config.publisher.allowHttpDeliveryUrls === undefined
         ? {}
         : { allowHttpDeliveryUrls: config.publisher.allowHttpDeliveryUrls }),
+      ...(config.publisher.retentionMs === undefined
+        ? {}
+        : { retentionMs: config.publisher.retentionMs }),
       store: config.publisher.store,
       subscriberClient: createHttpSubscriberClient(http),
     });

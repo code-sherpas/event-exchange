@@ -531,7 +531,7 @@ describe('unsubscribing', () => {
       );
       expect(stateOf(world)).toBe('none');
       // Its pending events no longer hold anything back from the retention.
-      world.clock.advance(8 * 24 * HOUR);
+      world.clock.advance(31 * 24 * HOUR);
       expect((await own(world).deleteDeliveredEvents())._unsafeUnwrap()).toBe(1);
     },
   );

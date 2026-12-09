@@ -1,5 +1,6 @@
 export { createEventExchange, type EventExchange, type EventExchangeConfig } from './exchange.js';
 export {
+  DEFAULT_RETENTION_MS,
   createPublisher,
   type ActivateRefusal,
   type ConfigurationError,

@@ -421,28 +421,71 @@ describe('the routes', () => {
   });
 });
 
+const DAY = 24 * 60 * 60 * 1000;
+
 describe('retention', () => {
-  it('deletes events accepted by every subscriber once they are seven days old, and keeps the rest', async () => {
-    const world = createWorld();
-    await world.settle();
-    await world.savePeople({ id: 'ana', name: 'Ana' });
-    await world.settle();
-    world.network.takeDown(SUBSCRIBER_URL);
-    await world.savePeople({ id: 'bea', name: 'Bea' });
-    await world.pass();
-    world.clock.advance(7 * 24 * 60 * 60 * 1000);
-    expect((await publisherOf(world).deleteDeliveredEvents())._unsafeUnwrap()).toBe(0);
-    world.clock.advance(1);
-    expect((await publisherOf(world).deleteDeliveredEvents())._unsafeUnwrap()).toBe(1);
-    expect(world.publisherStore.log.map(({ subject }) => subject)).toEqual(['bea']);
-  });
+  it.each([
+    { retention: 'left out, 30 days', retentionMs: undefined, periodMs: 30 * DAY },
+    { retention: 'one hour', retentionMs: 60 * 60 * 1000, periodMs: 60 * 60 * 1000 },
+    { retention: 'one millisecond, the shortest', retentionMs: 1, periodMs: 1 },
+    { retention: '90 days', retentionMs: 90 * DAY, periodMs: 90 * DAY },
+  ])(
+    'with a retention of $retention, deletes an event accepted by every subscriber just after it and not before, and never one still pending',
+    async ({ retentionMs, periodMs }) => {
+      const world = createWorld(retentionMs === undefined ? {} : { retentionMs });
+      await world.settle();
+      await world.savePeople({ id: 'ana', name: 'Ana' });
+      await world.settle();
+      world.network.takeDown(SUBSCRIBER_URL);
+      await world.savePeople({ id: 'bea', name: 'Bea' });
+      await world.pass();
+      world.clock.advance(periodMs);
+      expect((await publisherOf(world).deleteDeliveredEvents())._unsafeUnwrap()).toBe(0);
+      world.clock.advance(1);
+      expect((await publisherOf(world).deleteDeliveredEvents())._unsafeUnwrap()).toBe(1);
+      expect(world.publisherStore.log.map(({ subject }) => subject)).toEqual(['bea']);
+      // However long the subscriber takes to accept it, the pending one stays.
+      world.clock.advance(365 * DAY);
+      expect((await publisherOf(world).deleteDeliveredEvents())._unsafeUnwrap()).toBe(0);
+      expect(world.publisherStore.log.map(({ subject }) => subject)).toEqual(['bea']);
+      // Once accepted, it is long past its retention and goes.
+      world.network.bringUp(SUBSCRIBER_URL);
+      await world.settle();
+      expect((await publisherOf(world).deleteDeliveredEvents())._unsafeUnwrap()).toBe(1);
+      expect(world.publisherStore.log).toEqual([]);
+    },
+  );
+
+  it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1])(
+    'refuses a retention of %s milliseconds, which is not a positive whole number',
+    (retentionMs) => {
+      const created = createEventExchange<MemoryTransaction>({
+        application: PUBLISHER,
+        basePath: '',
+        callerIdentifier: testCallerIdentifier([]),
+        credentials: testCredentials(PUBLISHER),
+        reporter: new RecordingReporter(),
+        leases: new MemoryLeaseStore(),
+        publisher: {
+          eventTypes: [{ type: PERSON_CHANGED, schema: personChanged }],
+          allowList: {},
+          store: new MemoryPublisherStore(),
+          retentionMs,
+        },
+      });
+      expect(created._unsafeUnwrapErr()).toEqual({
+        kind: 'invalid-configuration',
+        problems: [expect.stringContaining('retention must be a positive whole number')],
+      });
+    },
+  );
 
   it('runs once a day, under the lease', async () => {
     const world = createWorld();
     await world.settle();
     await world.savePeople({ id: 'ana', name: 'Ana' });
     await world.settle();
-    world.clock.advance(8 * 24 * 60 * 60 * 1000);
+    world.clock.advance(31 * DAY);
     await world.publisher.runners.publisher?.tick();
     expect(world.publisherStore.log).toEqual([]);
   });

@@ -52,8 +52,10 @@ runner ── POST {subscriber}/v1/deliveries  ─────────▶   
 - **One runner** per application at a time, chosen by a lease in the database, looks for work
   about every second and wakes up at once when its own instance records or receives. A long
   pass renews the lease between batches and pages, and stops as soon as it has lost it.
-- **Retention**: the publisher keeps an event accepted by every subscriber of its type for seven
-  days; the subscriber deletes what it processed.
+- **Retention**: the publisher keeps an event accepted by every subscriber of its type for 30
+  days from when it was recorded, or the `retentionMs` it is given, and deletes it once a day
+  after that; an event some subscriber has not accepted stays, however long it takes. The
+  subscriber deletes what it processed.
 
 ## Installing
 
@@ -227,6 +229,22 @@ export const publisher = exchange.publisher ?? failToStart('no publisher is conf
 bytes in base64; `createEventExchange` fails with `invalid-configuration` and the list of
 problems — for instance a name that is not an application name, a type without its major version, an allow
 list that gives a type nobody publishes.
+
+**How long the log keeps an event.** Once every subscription of its type has accepted an event,
+the publisher keeps it for `publisher.retentionMs` from when it was recorded — 30 days
+(`DEFAULT_RETENTION_MS`) when left out — and a job of the runner, once a day, deletes what has
+passed it, so an event can stay up to a day longer. An event some subscription has not accepted
+yet is never deleted, however old. That period is two things at once:
+
+- **how long the content of an event a subscriber discarded can be recovered.** The subscriber
+  keeps nothing it has processed, and an inbox it loses when its subscription is replaced or
+  unsubscribed takes its events with it: from then on the publisher's log is the only place
+  their data is, until the retention deletes them;
+- **how long the personal data events carry lives in the log**, after the change that recorded
+  it. That is why the default is no longer: lengthen it only knowing that.
+
+A value that is not a positive whole number of milliseconds makes `createEventExchange` fail
+with `invalid-configuration`.
 
 A `dump` reads the current state of every aggregate of its type, a page at a time, ordered by
 a cursor of your choice: `null` asks for the first page, and a `nextCursor` of `null` says

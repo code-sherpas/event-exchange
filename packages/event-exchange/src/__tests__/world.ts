@@ -199,6 +199,8 @@ export interface World {
 
 export function createWorld(
   options: {
+    /** The publisher's retention: left out, the default. */
+    readonly retentionMs?: number;
     readonly allowList?: Readonly<Record<string, readonly string[]>>;
     readonly subscribedTypes?: readonly string[];
     /** The subscriber's declaration: left out, it takes the initial copy. */
@@ -233,6 +235,7 @@ export function createWorld(
       ],
       allowList: options.allowList ?? { [SUBSCRIBER]: [PERSON_CHANGED, PERSON_DELETED] },
       store: publisherStore,
+      ...(options.retentionMs === undefined ? {} : { retentionMs: options.retentionMs }),
     },
   })._unsafeUnwrap();
 
