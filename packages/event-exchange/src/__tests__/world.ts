@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { createEventExchange, type EventExchange } from '../exchange.js';
 import type { DumpReader, EventToRecord } from '../publisher.js';
 import type { ReportedFailure } from '../ports.js';
-import { handle, type HandlerFailure } from '../subscriber.js';
+import { handle, type HandlerFailure, type SubscribedEventType } from '../subscriber.js';
 import {
   InMemoryNetwork,
   ManualClock,
@@ -34,6 +34,33 @@ export const PERSON_CHANGED = 'person.changed.v1';
 export const PERSON_DELETED = 'person.deleted.v1';
 
 export type Person = z.infer<typeof personChanged>;
+
+/** A value a validator refuses and, like many, writes into its message: personal data. */
+export const REFUSED_VALUE = 'ana.secret@example.com';
+
+function quoteTheRefusedValue(issue: { readonly input?: unknown }): string {
+  return `${JSON.stringify(issue.input)} is not a name`;
+}
+
+/** `person.changed.v1` with a validator that writes the value it refused into its message. */
+export const personChangedQuotingTheValue: z.ZodType<Person> = z.object({
+  id: z.string(),
+  name: z.string({ error: quoteTheRefusedValue }),
+});
+
+/**
+ * The same, stricter about names: an email is not one. A subscriber that has it refuses what
+ * a publisher with `personChanged` records, and says so with the value.
+ */
+export const personChangedRefusingEmailsQuotingThem: z.ZodType<Person> = z.object({
+  id: z.string(),
+  name: z.string({ error: quoteTheRefusedValue }).refine(
+    function isNotAnEmail(name) {
+      return !name.includes('@');
+    },
+    { error: quoteTheRefusedValue },
+  ),
+});
 
 /** What error tracking threw, or rejected with, when it failed. */
 export const REPORTER_THREW = new Error('error tracking is down');
@@ -123,31 +150,35 @@ export class Copy {
   /** When set, the handler fails with it. */
   failWith: HandlerFailure | 'throw' | undefined;
 
+  readonly changed: SubscribedEventType<MemoryTransaction>;
+
+  constructor(changedSchema: z.ZodType<Person> = personChanged) {
+    this.changed = handle<MemoryTransaction, z.ZodType<Person>>(
+      PERSON_CHANGED,
+      changedSchema,
+      (state, transaction) => {
+        const failure = this.fail();
+        if (failure !== undefined) return failure;
+        transaction.afterCommit(() => {
+          this.applied.push({
+            type: state.type,
+            subject: state.subject,
+            version: state.subjectVersion,
+          });
+          const held = this.byId.get(state.subject);
+          if (held === undefined || state.subjectVersion > held.version)
+            this.byId.set(state.subject, { person: state.data, version: state.subjectVersion });
+        });
+        return okAsync(undefined);
+      },
+    );
+  }
+
   private fail(): ResultAsync<void, HandlerFailure> | undefined {
     if (this.failWith === undefined) return undefined;
     if (this.failWith === 'throw') throw new Error('the handler exploded');
     return errAsync(this.failWith);
   }
-
-  readonly changed = handle<MemoryTransaction, typeof personChanged>(
-    PERSON_CHANGED,
-    personChanged,
-    (state, transaction) => {
-      const failure = this.fail();
-      if (failure !== undefined) return failure;
-      transaction.afterCommit(() => {
-        this.applied.push({
-          type: state.type,
-          subject: state.subject,
-          version: state.subjectVersion,
-        });
-        const held = this.byId.get(state.subject);
-        if (held === undefined || state.subjectVersion > held.version)
-          this.byId.set(state.subject, { person: state.data, version: state.subjectVersion });
-      });
-      return okAsync(undefined);
-    },
-  );
 
   readonly deleted = handle<MemoryTransaction, typeof personDeleted>(
     PERSON_DELETED,
@@ -207,6 +238,11 @@ export function createWorld(
     readonly initialCopy?: boolean;
     /** Both applications' error tracking: left out, it records. */
     readonly errorTracking?: ErrorTracking;
+    /** The schema of `person.changed.v1` each application validates with: `personChanged` when left out. */
+    readonly personChangedSchema?: {
+      readonly publisher?: z.ZodType<Person>;
+      readonly subscriber?: z.ZodType<Person>;
+    };
   } = {},
 ): World {
   const clock = new ManualClock();
@@ -216,7 +252,7 @@ export function createWorld(
   const publisherStore = new MemoryPublisherStore();
   const subscriberStore = new MemorySubscriberStore();
   const people = new People();
-  const copy = new Copy();
+  const copy = new Copy(options.personChangedSchema?.subscriber);
   const known = [PUBLISHER, SUBSCRIBER, OUTSIDER];
 
   const publisher = createEventExchange<MemoryTransaction>({
@@ -230,7 +266,11 @@ export function createWorld(
     fetch: network.fetch,
     publisher: {
       eventTypes: [
-        { type: PERSON_CHANGED, schema: personChanged, dump: people.dump },
+        {
+          type: PERSON_CHANGED,
+          schema: options.personChangedSchema?.publisher ?? personChanged,
+          dump: people.dump,
+        },
         { type: PERSON_DELETED, schema: personDeleted },
       ],
       allowList: options.allowList ?? { [SUBSCRIBER]: [PERSON_CHANGED, PERSON_DELETED] },

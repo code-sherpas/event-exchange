@@ -1,5 +1,6 @@
 import type { ResultAsync } from 'neverthrow';
 import type { EventEnvelope, LoggedEvent } from './events.js';
+import type { SchemaViolationWhere } from './schema.js';
 import type { PublisherSubscription, SubscriberSubscription } from './subscriptions.js';
 
 /*
@@ -74,11 +75,15 @@ export type InvalidDumpItem =
   | { readonly kind: 'no-subject' }
   /** The aggregate's version is not a positive whole number. */
   | { readonly kind: 'no-positive-version'; readonly subject: string }
-  /** Its data does not satisfy the schema of its type. */
+  /**
+   * Its data does not satisfy the schema of its type: where, by the paths of the fields that
+   * fail, never with what the validator said, which may quote the value it refused.
+   */
   | {
       readonly kind: 'does-not-satisfy-schema';
       readonly subject: string;
       readonly subjectVersion: number;
+      readonly where: SchemaViolationWhere;
     };
 
 /**

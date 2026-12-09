@@ -628,7 +628,10 @@ out of range), 400 `type-not-in-subscription`, 404 `subscription-not-found`, 403
 has) and 409 `not-in-initial-copy` (it is already active or stopped). 503 `dump-read-failure`
 when the publisher's `dump` fails, and 500 `invalid-dump-item` when an item it read has an
 empty subject, a version that is not a positive integer, or data that does not
-satisfy the type's schema. The publisher reports that item at once (`invalid-dump-item`): the
+satisfy the type's schema. Its message names the type, the aggregate's id and version, and the
+paths of the fields that fail — `user.changed.v1: subject 4f0b…, version 4, does not satisfy its
+schema at email` — never the data nor what the validator said, which may quote the value it
+refused. The publisher reports that item at once (`invalid-dump-item`): the
 defect is in its own data or its own `dump`, and the subscriber's initial copy cannot go past it.
 
 **Activate** — on the publisher, `POST /v1/subscriptions/{id}/activate`, no body, once the
@@ -667,7 +670,9 @@ subscriber has stored everything up to that position, and a batch it already had
 again without storing anything. Refused, for the whole batch, with 400 `invalid-batch` (not
 that shape, over 100 events, out of order, an envelope that is not valid, an event from
 another source), 404 `subscription-not-found`, 403 `not-your-subscription`, 400
-`type-not-in-subscription` and 422 `event-does-not-satisfy-schema`.
+`type-not-in-subscription` and 422 `event-does-not-satisfy-schema`, whose message names the
+event's position, its type and the paths of the fields that fail — `event 42: user.changed.v1
+does not satisfy its schema at email` — never what the validator said.
 
 ### The command line
 

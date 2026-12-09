@@ -1,5 +1,5 @@
 import { Result, ResultAsync, errAsync, okAsync } from 'neverthrow';
-import type { CallerIdentifier, CallerRejection, StoreFailure } from '../ports.js';
+import type { CallerIdentifier, CallerRejection, InvalidDumpItem, StoreFailure } from '../ports.js';
 import type {
   ActivateRefusal,
   DumpFailure,
@@ -9,6 +9,7 @@ import type {
   SubscribeRefusal,
 } from '../publisher.js';
 import type { ReceiveRefusal, Subscriber } from '../subscriber.js';
+import { describeSchemaViolation, describeWhereItFails } from '../schema.js';
 import { PROTOCOL_VERSION, type ErrorBody } from './routes.js';
 
 /**
@@ -109,6 +110,22 @@ function dumpRefusal(refusal: DumpRefusal): Response {
   }
 }
 
+/**
+ * What the subscriber is told about an item of the dump that is not valid: the type, the
+ * aggregate and the fields that fail — never its data nor what the validator said, which may
+ * quote it and which the subscriber keeps as its last error and reports.
+ */
+function describeInvalidDumpItem(type: string, item: InvalidDumpItem): string {
+  switch (item.kind) {
+    case 'no-subject':
+      return `${type}: an item has no subject`;
+    case 'no-positive-version':
+      return `${type}: subject ${item.subject} has no positive version`;
+    case 'does-not-satisfy-schema':
+      return `${type}: subject ${item.subject}, version ${item.subjectVersion}, ${describeWhereItFails(item.where)}`;
+  }
+}
+
 function dumpFailure(failure: StoreFailure | DumpFailure): Response {
   switch (failure.kind) {
     case 'store-failure':
@@ -116,7 +133,7 @@ function dumpFailure(failure: StoreFailure | DumpFailure): Response {
     case 'dump-read-failure':
       return refuse(503, failure.kind, 'the current state could not be read; try again');
     case 'invalid-dump-item':
-      return refuse(500, failure.kind, `${failure.type}: ${failure.problem}`);
+      return refuse(500, failure.kind, describeInvalidDumpItem(failure.type, failure.item));
   }
 }
 
@@ -146,7 +163,11 @@ function receiveRefusal(refusal: ReceiveRefusal): Response {
     case 'type-not-in-subscription':
       return refuse(400, refusal.kind, `event ${refusal.position} is a ${refusal.type}`);
     case 'event-does-not-satisfy-schema':
-      return refuse(422, refusal.kind, `event ${refusal.position}: ${refusal.issues.join('; ')}`);
+      return refuse(
+        422,
+        refusal.kind,
+        `event ${refusal.position}: ${describeSchemaViolation(refusal.type, refusal.where)}`,
+      );
   }
 }
 

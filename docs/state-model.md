@@ -56,15 +56,19 @@ schema of its type — as soon as a subscriber asks for the page that holds it, 
 of it 24 hours later through `initial-copy-stuck`. The defect is the publisher's, its data or its
 `dump`, and only it can fix it.
 
-| State ↓      | Ask for a page with an item that is not valid                                                                                                                                                                                                                                    | Ask for it again, the item still not valid | Ask for it again, the item fixed     |
-| ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------ | ------------------------------------ |
-| Initial copy | Refused (500 `invalid-dump-item`, with the schema's issues for the subscriber); reported, once for the page however many items in it are not valid (`invalid-dump-item`: the subscription, the subscriber, the type with its version, the aggregate's id and version); no change | Refused; reported again                    | The page is served; nothing reported |
-| Active       | Refused: not in initial copy; nothing read, nothing reported                                                                                                                                                                                                                     | The same                                   | The same                             |
-| Stopped      | Refused: not in initial copy; nothing read, nothing reported                                                                                                                                                                                                                     | The same                                   | The same                             |
+| State ↓      | Ask for a page with an item that is not valid                                                                                                                                                                                                                                                                                                        | Ask for it again, the item still not valid | Ask for it again, the item fixed     |
+| ------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------ | ------------------------------------ |
+| Initial copy | Refused (500 `invalid-dump-item`, naming the type, the aggregate's id and version, and the paths of the fields that fail); reported, once for the page however many items in it are not valid (`invalid-dump-item`: the subscription, the subscriber, the type with its version, the aggregate's id and version, and the paths that fail); no change | Refused; reported again                    | The page is served; nothing reported |
+| Active       | Refused: not in initial copy; nothing read, nothing reported                                                                                                                                                                                                                                                                                         | The same                                   | The same                             |
+| Stopped      | Refused: not in initial copy; nothing read, nothing reported                                                                                                                                                                                                                                                                                         | The same                                   | The same                             |
 
-**What the report carries.** The aggregate is named — its id, and its version when the item has
-a positive one — and which rule it broke; never its data, nor the schema's messages, which some
-validators write with the value they refused. An item with no subject is reported as such.
+**What the report and the 500 carry.** The aggregate is named — its id, and its version when the
+item has a positive one — and which rule it broke, and for data that does not satisfy its schema,
+the paths of the fields that fail; never its data, nor the schema's messages, which some
+validators write with the value they refused («What a validator says», below). An item with no
+subject is reported as such. The 500's message reads, for each rule:
+`user.changed.v1: an item has no subject`, `user.changed.v1: subject 4f0b… has no positive
+version`, `user.changed.v1: subject 4f0b…, version 4, does not satisfy its schema at email`.
 
 **A repeat is reported again**, because the publisher answers each request without keeping
 anything about the ones before: remembering what it already reported would need state shared by
@@ -75,10 +79,35 @@ that, until the first request after the item is fixed. That volume is bounded an
 defect is still there; an error tracker that groups by kind and subject shows it as one issue.
 
 **For the subscriber nothing else changes**: it is refused, retries without end and copies
-nothing from that type until the page is served. After an hour of it, it reports
-`subscribing-failing-for-an-hour`, as for any failure at start, and its `lastError` is the
-publisher's answer, which carries the schema's messages; the 24-hour `initial-copy-stuck`
-still follows in the publisher if nobody fixes it.
+nothing from that type until the page is served. Its `subscribingStates()` shows the
+subscription `pending`, with the publisher's answer as `lastError` —
+`people-web-service answered 500 invalid-dump-item: user.changed.v1: subject 4f0b…, version 4,
+does not satisfy its schema at email`. After an hour of it, it reports
+`subscribing-failing-for-an-hour`, as for any failure at start, with that same `lastError`: the
+type, the aggregate and the fields, never the value. The 24-hour `initial-copy-stuck` still
+follows in the publisher if nobody fixes it.
+
+### What a validator says
+
+Decided by David on 2026-12-09: a validator may write the value it refused into its messages —
+an email, a name — so nothing the library sends to another application, keeps as a last error or
+reports carries those messages. It carries where the value fails instead: the type, the
+aggregate when there is one, and the paths of the fields that fail (`address.zip`; the value as
+a whole when the path is empty), or that the validator threw, without what it threw. The
+messages stay only in the `SchemaViolation` handed to the application that validated, in its
+`issues`, for it to use as it sees fit; its `where` holds what the library uses.
+
+| Where a value fails its schema                                 | What the other application gets                                                | What is kept and reported                                                                                               |
+| -------------------------------------------------------------- | ------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------- |
+| An item of the publisher's dump, in the publisher              | 500 `invalid-dump-item`: the type, the aggregate's id and version, the paths   | The publisher reports `invalid-dump-item` with the paths; the subscriber keeps the 500's message as its `lastError`     |
+| An item of a page, in the subscriber                           | —                                                                              | `lastError`: `user.changed.v1 does not satisfy its schema at email`; after an hour, `subscribing-failing-for-an-hour`   |
+| A delivered event, in the subscriber                           | 422 `event-does-not-satisfy-schema`: the event's position, its type, the paths | The publisher keeps the 422's message as its `lastError`; when the queue stops, `delivery-stopped` and `status` show it |
+| An event of the inbox, in the subscriber, when it is processed | —                                                                              | `lastError`: `user.changed.v1 does not satisfy its schema at email`; when processing stops, `processing-stopped`        |
+| An event the application records, in the publisher             | —                                                                              | Nothing: `record` fails, and returns the `SchemaViolation`, messages included, to the application that called it        |
+
+A path is made of the keys of the value, so a field whose keys are themselves data — a record
+keyed by email — names them; that is the schema's shape, and the publisher decides it. The cells
+are in `validator-messages.test.ts` and `schema.test.ts`.
 
 ### When the subscriber is taken off the allow list
 
@@ -176,10 +205,10 @@ to delete, and reports nothing.
 
 ## A subscription's inbox, in its subscriber
 
-| State ↓ / what happens →                     | A batch with greater positions              | A batch already received | An event that does not satisfy its schema         | Processed                     | A transient failure processing  | A permanent failure, after 5 retries | 1 h failing                      | Resume                   |
-| -------------------------------------------- | ------------------------------------------- | ------------------------ | ------------------------------------------------- | ----------------------------- | ------------------------------- | ------------------------------------ | -------------------------------- | ------------------------ |
-| Running (up to date, or with events pending) | Stored, mark moved; accepted up to its last | Accepted, nothing stored | Whole batch refused (permanent for the publisher) | Deleted; the next one follows | Retried, 1 s doubling up to 1 h | Stopped; reported                    | Reported, once; goes on retrying | Refused: not stopped     |
-| Stopped                                      | Stored; accepted (it keeps receiving)       | Accepted, nothing stored | Whole batch refused                               | —                             | —                               | —                                    | —                                | Running, retried at once |
+| State ↓ / what happens →                     | A batch with greater positions              | A batch already received | An event that does not satisfy its schema                                        | Processed                     | A transient failure processing  | A permanent failure, after 5 retries | 1 h failing                      | Resume                   |
+| -------------------------------------------- | ------------------------------------------- | ------------------------ | -------------------------------------------------------------------------------- | ----------------------------- | ------------------------------- | ------------------------------------ | -------------------------------- | ------------------------ |
+| Running (up to date, or with events pending) | Stored, mark moved; accepted up to its last | Accepted, nothing stored | Whole batch refused (422, with the paths that fail; permanent for the publisher) | Deleted; the next one follows | Retried, 1 s doubling up to 1 h | Stopped; reported                    | Reported, once; goes on retrying | Refused: not stopped     |
+| Stopped                                      | Stored; accepted (it keeps receiving)       | Accepted, nothing stored | Whole batch refused                                                              | —                             | —                               | —                                    | —                                | Running, retried at once |
 
 Also refused: a delivery to a subscription that does not exist, or that belongs to another
 publisher; a batch out of order, over 100 events, or not a batch; an event of a type the
