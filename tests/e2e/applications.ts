@@ -126,6 +126,8 @@ export async function startPeople(
   common: Omit<Common, 'name' | 'audiences'>,
   options: {
     readonly allowList: Readonly<Record<string, readonly string[]>>;
+    /** The publisher's retention: the library's default when left out. */
+    readonly retentionMs?: number;
     readonly db?: TestDatabase;
     readonly http?: Awaited<ReturnType<typeof startHttp>>;
   },
@@ -175,6 +177,7 @@ export async function startPeople(
       // The test applications listen on 127.0.0.1 over plain HTTP.
       allowHttpDeliveryUrls: true,
       store: createPostgresPublisherStore(db.database, { application: PEOPLE }),
+      ...(options.retentionMs === undefined ? {} : { retentionMs: options.retentionMs }),
     },
   })._unsafeUnwrap();
   http.setListener(exchange.nodeListener as EventExchange<unknown>['nodeListener']);
