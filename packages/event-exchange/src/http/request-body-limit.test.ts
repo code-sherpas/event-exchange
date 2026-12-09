@@ -345,7 +345,7 @@ describe('behind a real Node server', () => {
     });
   }
 
-  it('answers 413 to a Content-Length over the limit without waiting for the body', async () => {
+  it('answers 413 at once to a Content-Length over what it lets arrive, without waiting for the body', async () => {
     const port = await serve(subscriberWithLimit(createWorld()));
 
     const answer = await sendHeadOnly(
@@ -492,11 +492,10 @@ describe('behind a real Node server', () => {
     async (sending) => {
       const world = createWorld();
       const server = createServer(
-        createNodeListener(
-          subscriberWithLimit(world, LARGE_LIMIT),
-          new RecordingReporter(),
-          MOST_LET_ARRIVE,
-        ),
+        createNodeListener(subscriberWithLimit(world, LARGE_LIMIT), new RecordingReporter(), {
+          maxBodyBytes: MOST_LET_ARRIVE,
+          maxMs: 15_000,
+        }),
       );
       servers.push(server);
       let bytesRead = 0;
@@ -520,6 +519,63 @@ describe('behind a real Node server', () => {
     },
     30_000,
   );
+
+  it('waits for a body it lets arrive only so long: one that stalls is answered with 413 and its connection closed', async () => {
+    const world = createWorld();
+    const server = createServer(
+      createNodeListener(subscriberWithLimit(world), new RecordingReporter(), {
+        maxBodyBytes: 100 * LIMIT,
+        maxMs: 300,
+      }),
+    );
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as AddressInfo).port;
+    const startedAt = Date.now();
+
+    // Over the limit, within what it lets arrive, and the body never comes.
+    const answer = await sendHeadOnly(
+      port,
+      [
+        'POST /event-exchange/v1/deliveries HTTP/1.1',
+        'Host: school.test',
+        `Authorization: ${AS_PUBLISHER}`,
+        'Content-Type: application/json',
+        `Content-Length: ${2 * LIMIT}`,
+        '',
+        '',
+      ].join('\r\n'),
+    );
+
+    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(250);
+    expect(answer).toMatch(/^HTTP\/1\.1 413 /);
+    expect(answer).toMatch(/\r\nConnection: close\r\n/i);
+    expect(await connectionsAfterClosing(server, 1000)).toBe(0);
+  });
+
+  it('keeps the connection open after an answer that read the whole body', async () => {
+    const world = createWorld();
+    const server = createServer(toNodeListener(subscriberWithLimit(world)));
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as AddressInfo).port;
+
+    const seen: { status: number; connection: string | null }[] = [];
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const answer = await fetch(`http://127.0.0.1:${port}/event-exchange/v1/deliveries`, {
+        method: 'POST',
+        headers: { authorization: AS_PUBLISHER, 'content-type': 'application/json' },
+        body: '{}',
+      });
+      await answer.arrayBuffer();
+      seen.push({ status: answer.status, connection: answer.headers.get('connection') });
+    }
+
+    expect(seen).toEqual([
+      { status: 400, connection: 'keep-alive' },
+      { status: 400, connection: 'keep-alive' },
+    ]);
+  });
 });
 
 describe('for the publisher that delivers it', () => {

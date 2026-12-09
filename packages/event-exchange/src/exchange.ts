@@ -27,6 +27,7 @@ import {
 import { createHttpPublisherClient, createHttpSubscriberClient } from './http/client.js';
 import {
   DEFAULT_MAX_DISCARDED_BODY_BYTES,
+  MAX_DISCARD_MS,
   createNodeListener,
   type toNodeListener,
 } from './http/node.js';
@@ -227,7 +228,10 @@ export function createEventExchange<Transaction>(
     publisher,
     subscriber,
     handleRequest,
-    nodeListener: createNodeListener(handleRequest, config.reporter, maxDiscardedBodyBytes),
+    nodeListener: createNodeListener(handleRequest, config.reporter, {
+      maxBodyBytes: maxDiscardedBodyBytes,
+      maxMs: MAX_DISCARD_MS,
+    }),
     start() {
       const checked: ResultAsync<void, RetiredTypeStillSubscribed | StoreFailure> =
         publisher === undefined ? okAsync(undefined) : publisher.checkNoRetiredTypeIsSubscribed();

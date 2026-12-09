@@ -76,16 +76,29 @@ const parseTarget = Result.fromThrowable(
 );
 
 /**
- * The most of a request's body the listener lets arrive, read by the handler and discarded
- * after it, when `toNodeListener` is called on its own: 64 MiB, four times
- * `DEFAULT_MAX_REQUEST_BODY_BYTES`. `createEventExchange` passes four times its own
- * `maxRequestBodyBytes`, never less than this.
+ * The most of a request's body the listener lets arrive — read by the handler and dropped
+ * after it — when `toNodeListener` is called on its own: 64 MiB, four times
+ * `DEFAULT_MAX_REQUEST_BODY_BYTES`. `createEventExchange` lets four times its own
+ * `maxRequestBodyBytes` arrive, never less than this.
  *
- * Discarding holds no memory — each chunk is dropped as it arrives — so the limit is on the
- * bandwidth and the time one refused request may take: 64 MiB is about half a second at
- * 1 Gbit/s and five at 100 Mbit/s, within the 15 seconds a publisher waits for an answer.
+ * Dropping holds no memory — each chunk goes as it arrives — so the limit is on the bandwidth
+ * one refused request may take: 64 MiB is about half a second at 1 Gbit/s and five at
+ * 100 Mbit/s.
  */
 export const DEFAULT_MAX_DISCARDED_BODY_BYTES = 64 * 1024 * 1024;
+
+/**
+ * The longest the listener waits for the rest of a body before answering anyway: 15 seconds,
+ * what a publisher waits for an answer before it gives up. A body that takes longer is not
+ * waited for, so a caller that announces a body and stalls cannot hold the connection.
+ */
+export const MAX_DISCARD_MS = 15_000;
+
+/** How much of a body the listener lets arrive after the handler answered, and for how long. */
+export interface DiscardLimits {
+  readonly maxBodyBytes: number;
+  readonly maxMs: number;
+}
 
 /**
  * The request's body as the handler reads it, and what the handler did not read. The handler
@@ -121,6 +134,17 @@ function bodyOf(request: NodeRequest): NodeBody {
   return { stream, source, read };
 }
 
+const bodyOfOrFailure = Result.fromThrowable(bodyOf, requestNotBuilt);
+
+/** The body the request carries, if it carries one; building its stream can still throw. */
+function openBody(
+  request: NodeRequest,
+  method: string,
+): Result<NodeBody | undefined, InternalFailure> {
+  if (!carriesBody(request, method)) return ok(undefined);
+  return bodyOfOrFailure(request);
+}
+
 const buildRequest = Result.fromThrowable(
   (url: URL, request: NodeRequest, method: string, body: NodeBody | undefined) => {
     const headers = new Headers();
@@ -149,12 +173,15 @@ const buildRequest = Result.fromThrowable(
  * - `too-large`: the body is larger than the listener lets arrive. The answer goes at once with
  *   `Connection: close`, and the connection is closed behind it without reading the rest: a
  *   caller still sending may see the connection reset instead of the answer.
+ * - `too-slow`: the rest did not arrive within `MAX_DISCARD_MS`. The answer goes at once with
+ *   `Connection: close`, and the connection is closed behind it, as for `too-large`.
  * - `caller-gone`: the body stopped arriving before its end; there is no one to answer.
  */
 type RestOfBody =
   | { readonly kind: 'nothing-left' }
   | { readonly kind: 'discarded' }
   | { readonly kind: 'too-large' }
+  | { readonly kind: 'too-slow' }
   | { readonly kind: 'caller-gone' };
 
 /** Whether the request has a body: it says so with `Transfer-Encoding` or a `Content-Length` above 0. */
@@ -172,13 +199,29 @@ function declaredLength(request: NodeRequest): number | undefined {
   return Number(header.trim());
 }
 
-async function readAndDrop(body: NodeBody, maxBytes: number): Promise<RestOfBody> {
+/** The next chunk, or `late` once `ms` have passed without one. */
+function readWithin(
+  source: ReadableStreamDefaultReader<Uint8Array>,
+  ms: number,
+): Promise<Awaited<ReturnType<ReadableStreamDefaultReader<Uint8Array>['read']>> | 'late'> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<'late'>(function giveUpLater(resolve) {
+    timer = setTimeout(resolve, Math.max(ms, 0), 'late');
+  });
+  return Promise.race([source.read(), late]).finally(function stopWaiting() {
+    clearTimeout(timer);
+  });
+}
+
+async function readAndDrop(body: NodeBody, limits: DiscardLimits): Promise<RestOfBody> {
+  const giveUpAt = Date.now() + limits.maxMs;
   let total = body.read.bytes;
   for (;;) {
-    const chunk = await body.source.read();
+    const chunk = await readWithin(body.source, giveUpAt - Date.now());
+    if (chunk === 'late') return { kind: 'too-slow' };
     if (chunk.done) return { kind: 'discarded' };
     total += chunk.value.byteLength;
-    if (total > maxBytes) return { kind: 'too-large' };
+    if (total > limits.maxBodyBytes) return { kind: 'too-large' };
   }
 }
 
@@ -187,18 +230,19 @@ const readAndDropRest = ResultAsync.fromThrowable(readAndDrop, (): RestOfBody =>
 }));
 
 /**
- * Reads what the handler left of the body and drops it, up to `maxBytes` of body in all.
- * Never fails: each way it ends is a `RestOfBody`.
+ * Reads what the handler left of the body and drops it, up to `limits`. Never fails: each way
+ * it ends is a `RestOfBody`.
  */
 function discardRest(
   request: NodeRequest,
   body: NodeBody | undefined,
-  maxBytes: number,
+  limits: DiscardLimits,
 ): ResultAsync<RestOfBody, never> {
   if (body === undefined || body.read.ended) return okAsync({ kind: 'nothing-left' });
   const declared = declaredLength(request);
-  if (declared !== undefined && declared > maxBytes) return okAsync({ kind: 'too-large' });
-  return readAndDropRest(body, maxBytes).orElse((gone) => okAsync(gone));
+  if (declared !== undefined && declared > limits.maxBodyBytes)
+    return okAsync({ kind: 'too-large' });
+  return readAndDropRest(body, limits).orElse((gone) => okAsync(gone));
 }
 
 /** The URL the request names, or why it names none. */
@@ -233,6 +277,7 @@ function closesConnection(rest: RestOfBody): boolean {
       return false;
     case 'discarded':
     case 'too-large':
+    case 'too-slow':
     case 'caller-gone':
       return true;
   }
@@ -246,14 +291,14 @@ function writeAnswer(
   request: NodeRequest,
   response: ServerResponse,
   body: NodeBody | undefined,
-  maxBodyBytes: number,
+  limits: DiscardLimits,
   webResponse: Response,
 ): ResultAsync<void, InternalFailure> {
   return ResultAsync.fromPromise(webResponse.arrayBuffer(), (cause): InternalFailure => ({
     kind: 'handler-failed',
     cause,
   })).andThen((answer) =>
-    discardRest(request, body, maxBodyBytes).andThen(function writeOrDrop(rest) {
+    discardRest(request, body, limits).andThen(function writeOrDrop(rest) {
       if (rest.kind === 'caller-gone') {
         response.destroy();
         return ok(undefined);
@@ -340,25 +385,29 @@ function originOf(failure: InternalFailure): FailureOrigin | undefined {
  * of the body has arrived and been dropped, with `Connection: close`, so a caller that sends the
  * whole body before reading, as `fetch` does, always receives it: closing the connection on a
  * body still arriving resets it, and the caller sees a broken connection instead of the answer.
- * A body larger than {@link DEFAULT_MAX_DISCARDED_BODY_BYTES} in all is not read to its end: the
- * answer goes at once and the connection is closed behind it.
+ * A body larger than {@link DEFAULT_MAX_DISCARDED_BODY_BYTES} in all, or whose rest takes longer
+ * than {@link MAX_DISCARD_MS} to arrive, is not waited for: the answer goes at once and the
+ * connection is closed behind it, so its sender may see it broken instead.
  */
 export function toNodeListener(
   handler: RequestHandler,
   reporter: FailureReporter = standardErrorReporter,
 ): (request: NodeRequest, response: ServerResponse) => void {
-  return createNodeListener(handler, reporter, DEFAULT_MAX_DISCARDED_BODY_BYTES);
+  return createNodeListener(handler, reporter, {
+    maxBodyBytes: DEFAULT_MAX_DISCARDED_BODY_BYTES,
+    maxMs: MAX_DISCARD_MS,
+  });
 }
 
 /**
- * {@link toNodeListener}, letting at most `maxBodyBytes` of a body arrive — a positive whole
- * number the caller, `createEventExchange`, has derived from a limit it checked. Not exported
- * from the package.
+ * {@link toNodeListener}, with the `limits` of what it lets arrive after the handler answered —
+ * positive numbers the caller, `createEventExchange`, has derived from a limit it checked. Not
+ * exported from the package.
  */
 export function createNodeListener(
   handler: RequestHandler,
   reporter: FailureReporter,
-  maxBodyBytes: number,
+  limits: DiscardLimits,
 ): (request: NodeRequest, response: ServerResponse) => void {
   const callHandler = ResultAsync.fromThrowable(handler, (cause): InternalFailure => ({
     kind: 'handler-failed',
@@ -376,10 +425,15 @@ export function createNodeListener(
       return;
     }
     const target = url.value;
-    const body = carriesBody(request, method) ? bodyOf(request) : undefined;
-    void buildRequest(target, request, method, body)
-      .asyncAndThen(callHandler)
-      .andThen((webResponse) => writeAnswer(request, response, body, maxBodyBytes, webResponse))
+    void openBody(request, method)
+      .andThen(function build(body) {
+        return buildRequest(target, request, method, body).map((built) => ({ built, body }));
+      })
+      .asyncAndThen(function answer({ built, body }) {
+        return callHandler(built).andThen((webResponse) =>
+          writeAnswer(request, response, body, limits, webResponse),
+        );
+      })
       .match(
         () => undefined,
         function answerAndReport(failure) {

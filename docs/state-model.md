@@ -330,14 +330,17 @@ processing an event and deleting it from the inbox commit together; nothing is e
   caller already identified gets that far; anyone else is refused with 401 first. A body
   whose stream fails before its end — the caller went away — is refused (400,
   `unreadable-body`). The cells are in `http/request-body-limit.test.ts`. Through
-  `nodeListener`, an answer given before the whole body was read — the 413, a 401, any refusal
-  that does not read it — goes only once the rest has arrived and been dropped, with
+  `nodeListener`, an answer the handler gives before the whole body was read — the 413, a 401,
+  any refusal that does not read it — goes only once the rest has arrived and been dropped, with
   `Connection: close`, so the caller, which sends its whole body before reading, receives it
   (ALEXANDRIA-921, decided by David on 2026-12-09); before, the connection was closed on a body
   still arriving and the caller saw it broken, every other time. It lets at most four times
-  `maxRequestBodyBytes` arrive in all, never less than 64 MiB; past that the answer goes at once,
-  the connection is closed behind it, and the caller may see it broken. A body that stops
-  arriving while it is dropped gets no answer. Through
+  `maxRequestBodyBytes` arrive in all, never less than 64 MiB, and waits for the rest at most
+  15 seconds; past either the answer goes at once, the connection is closed behind it, and the
+  caller may see it broken. A body that stops arriving because the caller went away gets no
+  answer. When the handler fails instead of answering, its 500 does not wait for the rest: it
+  goes at once with `Connection: close`. A request whose body the handler read whole, or with no
+  body, keeps its connection. Through
   `nodeListener`, before the caller is identified, a request that cannot be read as one is
   refused with its reason and not reported — it is the caller's mistake: a `Host` that is not a
   host, or a target that is not a URL (400, `malformed-request`); a method a `Request` cannot
@@ -376,8 +379,9 @@ processing an event and deleting it from the inbox commit together; nothing is e
   resumes by hand once the subscriber has raised its limit, and nothing is skipped meanwhile.
   The publisher receives the 413 because the subscriber's `nodeListener` drops the rest of the
   body before answering («A call to a route»); a batch larger than four times the subscriber's
-  limit, and than 64 MiB, may reach it as a broken connection instead — transient, retried
-  without end, with «fetch failed» as its last error.
+  limit, and than 64 MiB, or one that takes longer than 15 seconds to send — the publisher's own
+  timeout too — may reach it as a broken connection instead: transient, retried without end,
+  with «fetch failed» as its last error.
 - **Process**: processed; transient; permanent; unexpected (permanent): no handler for the type,
   or a handler that throws or rejects, kept by the class and code of what it threw.
 - **Obtain a credential**: the stored token, still valid; renewed; the provider not answering
