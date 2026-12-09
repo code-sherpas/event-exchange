@@ -27,4 +27,10 @@ instead: the type, the aggregate and the paths of the fields that fail.
   `problem`, and `ReceiveRefusal`'s `event-does-not-satisfy-schema` has `type` and `where` in
   place of `issues`.
 
-The routes, the status codes and the error codes are the same; only the messages change.
+A path names fields and positions only (`address.zip`, `items.2`); a segment that is not a
+field's name — a key of a record keyed by email — is written `*`, because it can be the value
+refused.
+
+The routes, the status codes and the error codes are the same; only the messages change. Both
+sides stop sending the messages once both run this version, and a `lastError` stored before the
+upgrade keeps its text until its queue moves again or is resumed.

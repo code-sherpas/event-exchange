@@ -199,7 +199,6 @@ type SubscribingFailure =
   | SchemaViolation
   | HandlerFailure
   | { readonly kind: 'unexpected'; readonly reason: string }
-  | { readonly kind: 'invalid-dump-item'; readonly problem: string }
   /** Another instance took the runner's lease mid-way: it carries on, nothing failed. */
   | { readonly kind: 'lease-lost' };
 
@@ -249,8 +248,6 @@ function describe(failure: SubscribingFailure | ProcessingFailure): string {
     case 'permanent':
     case 'unexpected':
       return failure.reason;
-    case 'invalid-dump-item':
-      return failure.problem;
     case 'lease-lost':
       return 'another instance took over';
   }
@@ -592,7 +589,6 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
       case 'transient':
       case 'permanent':
       case 'unexpected':
-      case 'invalid-dump-item':
       case 'lease-lost':
         break;
     }

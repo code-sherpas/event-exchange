@@ -105,9 +105,22 @@ messages stay only in the `SchemaViolation` handed to the application that valid
 | An event of the inbox, in the subscriber, when it is processed | —                                                                              | `lastError`: `user.changed.v1 does not satisfy its schema at email`; when processing stops, `processing-stopped`        |
 | An event the application records, in the publisher             | —                                                                              | Nothing: `record` fails, and returns the `SchemaViolation`, messages included, to the application that called it        |
 
-A path is made of the keys of the value, so a field whose keys are themselves data — a record
-keyed by email — names them; that is the schema's shape, and the publisher decides it. The cells
-are in `validator-messages.test.ts` and `schema.test.ts`.
+**A path names fields, not data.** Each segment is a field's name as code writes one (`zip`,
+`givenName`) or a position in a list (`items.2`). Any other segment is a key of the value
+itself — a record keyed by email — and can be the very value refused, so it is written `*`:
+`friends.*`. A record whose keys look like field names (`ana`, `Ana`) is not told apart from a
+field, and its key goes as it is.
+
+**Upgrading.** Both sides stop sending the messages only once both run this version: a
+publisher not yet upgraded still sends them in its 500, and a subscriber not yet upgraded in its
+422, and the other side keeps them as its `lastError`. A `lastError` stored before the upgrade —
+a queue stopped with a 422, for instance — keeps its text until the queue moves again or is
+resumed.
+
+The cells: through the routes and the runners, `validator-messages.test.ts` (the 500, the 422,
+the subscriber's own validator at start and processing, a validator that throws, `record`) and
+`outcomes.test.ts` (the 500 for each rule); the paths themselves, the value as a whole and record
+keys, `schema.test.ts`.
 
 ### When the subscriber is taken off the allow list
 

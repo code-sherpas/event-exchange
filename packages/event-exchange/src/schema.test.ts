@@ -53,6 +53,12 @@ describe('validating against a schema', () => {
       { kind: 'paths', paths: [''] },
     ],
     [
+      'writes a key of a record that is not a field name as *, because it may be the value refused',
+      z.object({ friends: z.record(z.email(), z.number()), list: z.array(z.string()) }),
+      { friends: { [REFUSED_VALUE]: 'one' }, list: ['a', 2] },
+      { kind: 'paths', paths: ['friends.*', 'list.1'] },
+    ],
+    [
       'says the validator threw, without what it threw',
       throwingValidator,
       { name: REFUSED_VALUE },

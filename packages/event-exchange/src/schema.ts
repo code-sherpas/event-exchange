@@ -57,20 +57,31 @@ export type SchemaViolation = {
   readonly where: SchemaViolationWhere;
 };
 
-function pathOf(issue: StandardSchemaV1.Issue): string {
-  return (issue.path ?? [])
-    .map((segment) => String(typeof segment === 'object' ? segment.key : segment))
-    .join('.');
+function segmentsOf(issue: StandardSchemaV1.Issue): readonly string[] {
+  return (issue.path ?? []).map((segment) =>
+    String(typeof segment === 'object' ? segment.key : segment),
+  );
 }
 
 function describeIssue(issue: StandardSchemaV1.Issue): string {
-  const path = pathOf(issue);
+  const path = segmentsOf(issue).join('.');
   return path === '' ? issue.message : `${path}: ${issue.message}`;
 }
 
-/** Each path once, in the order the validator gave them. */
+/** A field's name, as code names it, or a position in a list. */
+const FIELD_NAME = /^(?:[A-Za-z_$][A-Za-z0-9_$]*|\d+)$/;
+
+/**
+ * A segment of a path is a field's name or a position, unless it is a key of the value itself —
+ * a record keyed by email — which can be the value refused: such a key is written `*`.
+ */
+function withoutDataKeys(segment: string): string {
+  return FIELD_NAME.test(segment) ? segment : '*';
+}
+
+/** Each path once, in the order the validator gave them, with no key that may be data. */
 function pathsOf(issues: ReadonlyArray<StandardSchemaV1.Issue>): readonly string[] {
-  return [...new Set(issues.map(pathOf))];
+  return [...new Set(issues.map((issue) => segmentsOf(issue).map(withoutDataKeys).join('.')))];
 }
 
 function toViolation(type: string, error: unknown): SchemaViolation {
