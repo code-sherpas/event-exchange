@@ -31,5 +31,10 @@ exported, for a handler that writes the `reason` of a failure it declares: that 
 and reported as the handler wrote it. `RecordingReporter` keeps the origins in `origins`, and
 `Outage.start` takes the error the database throws.
 
+`redactError` (exported, with `RedactedError`) is what an application's reporter sends to error
+tracking of the `origin`: the class, the code and the stack frames of the error and of every
+`cause` and every error an `AggregateError` gathers, never a message nor the first line of a
+stack, as plain data. The README's reporter uses it; it is the rule for every application.
+
 A `lastError` stored before the upgrade keeps its text until its queue moves again or is resumed;
 a queue retrying at the upgrade can report it once more after its hour.

@@ -74,3 +74,77 @@ export function describeError(error: unknown): string {
   const { className, code } = summarizeError(error);
   return code === undefined ? className : `${className}, code ${code}`;
 }
+
+/**
+ * What error tracking may receive of an error the library did not make — the `origin` of a
+ * report: its class and code, the frames of its stack, and the same of its `cause` and, for an
+ * `AggregateError`, of each of its `errors`. Never a message: not the error's, not the first
+ * line of its stack (`Name: message`), not the lines a message that spans several adds, not
+ * those of the errors it wraps. Plain data, ready to serialize.
+ */
+export interface RedactedError extends ErrorSummary {
+  /** The frames of its stack (`at fn (file:line:col)`), without anything else: empty when it has none. */
+  readonly frames: readonly string[];
+  /** The same, of its `cause`, when it has one. */
+  readonly cause?: RedactedError;
+  /** The same, of each error an `AggregateError` gathers. */
+  readonly errors?: readonly RedactedError[];
+}
+
+/**
+ * A frame of a V8 stack, as Node writes it: `at`, then where, ending in a position
+ * (`file:12:5`, with or without its parentheses), `<anonymous>`, `native` or `index 0`. Every
+ * other line can be a message's.
+ */
+const FRAME = /^\s*at \S.*(?::\d+:\d+\)?|<anonymous>\)?|\(native\)|\(index \d+\))$/;
+
+/** How deep the causes and the gathered errors are followed: a chain longer than this is cut. */
+const MAX_DEPTH = 8;
+
+function framesOf(error: unknown): readonly string[] {
+  if (typeof error !== 'object' || error === null) return [];
+  const stack: unknown = (error as { stack?: unknown }).stack;
+  if (typeof stack !== 'string') return [];
+  return stack
+    .split('\n')
+    .filter((line) => FRAME.test(line))
+    .map((line) => line.trim());
+}
+
+function redactWithin(error: unknown, depth: number, seen: Set<unknown>): RedactedError {
+  const summary = summarizeError(error);
+  const frames = readFrames(error).unwrapOr([]);
+  if (typeof error !== 'object' || error === null || depth >= MAX_DEPTH || seen.has(error))
+    return { ...summary, frames };
+  seen.add(error);
+  const cause = readField(error, 'cause').unwrapOr(undefined);
+  const gathered = readField(error, 'errors').unwrapOr(undefined);
+  return {
+    ...summary,
+    frames,
+    ...(cause === undefined ? {} : { cause: redactWithin(cause, depth + 1, seen) }),
+    ...(error instanceof AggregateError && Array.isArray(gathered)
+      ? {
+          errors: gathered.map(function redactGathered(each: unknown) {
+            return redactWithin(each, depth + 1, seen);
+          }),
+        }
+      : {}),
+  };
+}
+
+const readFrames = Result.fromThrowable(framesOf, () => 'unreadable' as const);
+
+const readField = Result.fromThrowable(
+  (error: object, field: 'cause' | 'errors'): unknown => (error as Record<string, unknown>)[field],
+  () => 'unreadable' as const,
+);
+
+/**
+ * What an application's reporter sends to error tracking of the `origin` it is handed: the
+ * class, the code and the stack frames of the error and of every error it wraps, never what
+ * any of them says. It never throws.
+ */
+export function redactError(error: unknown): RedactedError {
+  return redactWithin(error, 0, new Set());
+}
