@@ -104,11 +104,11 @@ processing an event and deleting it from the inbox commit together; nothing is e
 
 ## Who classifies a failure
 
-| Where                 | Transient: retried without end                                                                                          | Permanent: 5 retries in about 30 minutes, then the queue stops                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| --------------------- | ----------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Delivering            | No answer, a timeout, a 5xx, 408 or 429; the credential provider not answering; the database                            | The subscriber refusing (4xx other than 401 and 408); an answer that makes no sense; the subscriber accepting nothing; credentials refused (401, or by the provider), which is also reported each time, and, when the refusal is an expired or invalid token, whose token is forgotten — once, until a call succeeds — so the next attempt asks for a new one; a misconfiguration (unknown application, another audience) keeps it, so retries do not spend the provider's token quota |
-| Processing            | What the handler declares transient; the database (unavailable, a write conflict)                                       | What the handler declares permanent; an event that no longer satisfies its schema; a handler that throws or whose result rejects; no handler for the type                                                                                                                                                                                                                                                                                                                              |
-| Subscribing, at start | Everything is retried, refusals included, waiting 1 s doubling up to 1 h: a refusal clears once the publisher allows it | — (a refusal is reported once per streak; credentials refused, each time)                                                                                                                                                                                                                                                                                                                                                                                                              |
+| Where                 | Transient: retried without end                                                                                          | Permanent: 5 retries in about 30 minutes, then the queue stops                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| --------------------- | ----------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Delivering            | No answer, a timeout, a 5xx, 408 or 429; the credential provider not answering; the database                            | The subscriber refusing (4xx other than 401 and 408), a batch over its body limit (413) included; an answer that makes no sense; the subscriber accepting nothing; credentials refused (401, or by the provider), which is also reported each time, and, when the refusal is an expired or invalid token, whose token is forgotten — once, until a call succeeds — so the next attempt asks for a new one; a misconfiguration (unknown application, another audience) keeps it, so retries do not spend the provider's token quota |
+| Processing            | What the handler declares transient; the database (unavailable, a write conflict)                                       | What the handler declares permanent; an event that no longer satisfies its schema; a handler that throws or whose result rejects; no handler for the type                                                                                                                                                                                                                                                                                                                                                                          |
+| Subscribing, at start | Everything is retried, refusals included, waiting 1 s doubling up to 1 h: a refusal clears once the publisher allows it | — (a refusal is reported once per streak; credentials refused, each time)                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 
 ## Outcomes of each operation
 
@@ -119,10 +119,15 @@ processing an event and deleting it from the inbox commit together; nothing is e
   malformed token, an invalid one (signature, issuer), an expired one, one for another audience,
   a person's token, or an application nobody listed; or 503 when the keys cannot be fetched.
   On every route, a body that is not JSON is refused (400) and a database that does not answer
-  is 503, which the caller retries. Through `nodeListener`, before the caller is identified, a
-  request that cannot be read as one is refused with its reason and not reported — it is the
-  caller's mistake: a `Host` that is not a host, or a target that is not a URL (400,
-  `malformed-request`); a method a `Request` cannot carry, such as `TRACE` (405,
+  is 503, which the caller retries. A body larger than `maxRequestBodyBytes` (16 MiB unless the
+  application sets it) is refused with 413 (`body-too-large`) and its reason, decided by David
+  on 2026-12-09: when `Content-Length` already passes the limit, before reading any of it;
+  without it, as soon as what has arrived passes the limit, without reading the rest. Only a
+  caller already identified gets that far; anyone else is refused with 401 first. The cells are
+  in `http/request-body-limit.test.ts`. Through `nodeListener`, before the caller is
+  identified, a request that cannot be read as one is refused with its reason and not reported
+  — it is the caller's mistake: a `Host` that is not a host, or a target that is not a URL
+  (400, `malformed-request`); a method a `Request` cannot carry, such as `TRACE` (405,
   `method-not-allowed`). A handler that throws or rejects instead of answering is a 500
   (`internal-error`). Either way the process keeps serving; the cells are in
   `http/node.test.ts`.
@@ -138,7 +143,11 @@ processing an event and deleting it from the inbox commit together; nothing is e
 - **Activate**: active; no change when already active; refused when stopped (409), not found
   (404), not yours (403) or no longer authorized (403).
 - **Deliver**: accepted up to N; refused (permanent); no answer or server error (transient);
-  credentials refused (permanent, reported).
+  credentials refused (permanent, reported). A batch larger than the subscriber's
+  `maxRequestBodyBytes` is one of the refusals: 413 is permanent, because sending it again
+  cannot fix it, so the queue stops after its retries, reported with
+  `refused with 413 body-too-large: …` as its last error, which `status` shows. It resumes by
+  hand once the subscriber has raised its limit, and nothing is skipped meanwhile.
 - **Process**: processed; transient; permanent; unexpected (permanent).
 - **Obtain a credential**: the stored token, still valid; renewed; the provider not answering
   (transient); credentials refused (permanent, reported); a stored token that cannot be

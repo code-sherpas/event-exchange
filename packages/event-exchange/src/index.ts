@@ -41,6 +41,7 @@ export {
 } from './runner.js';
 export { runCommandLine, type CommandLineConfig, type CommandLineOutcome } from './cli.js';
 export {
+  DEFAULT_MAX_REQUEST_BODY_BYTES,
   createRequestHandler,
   type RequestHandler,
   type RequestHandlerConfig,

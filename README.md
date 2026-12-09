@@ -394,6 +394,19 @@ as events, with `origin.kind` set to `initial-copy`.
 An application can publish and subscribe at once: give `createEventExchange` both `publisher`
 and `subscriber`, with the audiences and the callers of both.
 
+**The largest body it reads.** The routes read a request's body only up to
+`maxRequestBodyBytes`, 16 MiB (`DEFAULT_MAX_REQUEST_BODY_BYTES`) when left out, and refuse a
+larger one with 413 `body-too-large`: before reading any of it when `Content-Length` already
+passes the limit, and otherwise as soon as what has arrived passes it. The largest body a
+publisher sends is a delivery of 100 events, each with the whole state of its aggregate in an
+envelope of about half a kilobyte, so 16 MiB leaves some 160 KiB of JSON per aggregate in a
+full batch — dozens of times what an aggregate usually takes. **If a publisher's aggregates
+are larger, the subscriber must raise the limit**: a 413 is permanent for the publisher, whose
+queue to that subscriber stops after its retries with `refused with 413 body-too-large` as its
+last error, reported and shown by `status`. Once the subscriber has raised it, resume that
+queue in the publisher (`resume <subscription-id>`); nothing is skipped meanwhile. A value that
+is not a positive whole number makes `createEventExchange` fail with `invalid-configuration`.
+
 #### Reacting, without a copy
 
 A subscription serves to keep a copy of the publisher's data — a projection — or to react, doing
@@ -539,8 +552,9 @@ On every route, the caller can be refused before anything else: 401 with `missin
 `malformed-token`, `invalid-token`, `expired-token`, `wrong-audience`, `person-token` or
 `unknown-application`, or 503 `verifier-unavailable` when the keys cannot be fetched. A path
 that is not a route answers 404 `unknown-route`, a route with another method 405
-`method-not-allowed`, a body that is not JSON 400 `invalid-json`, and a database that does not
-answer 503 `temporarily-unavailable`. A route of a role the application does not play — a
+`method-not-allowed`, a body that is not JSON 400 `invalid-json`, a body larger than
+`maxRequestBodyBytes` 413 `body-too-large`, and a database that does not answer 503
+`temporarily-unavailable`. A route of a role the application does not play — a
 delivery to an application that subscribes to nothing — answers 404 `unknown-route`.
 
 **Subscribe** — on the publisher, `POST /v1/subscriptions`:
