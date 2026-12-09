@@ -201,10 +201,12 @@ const DEFAULT_BATCH_SIZE = MAX_BATCH_SIZE;
 /** How long an event every subscription has accepted is kept, when `retentionMs` is left out: 30 days. */
 export const DEFAULT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 /**
- * The longest `retentionMs` accepted: 3,650 days, about ten years. Not a business limit: it keeps
- * the cutoff, now minus the retention, a valid date, which a safe integer near its maximum would not.
+ * The longest `retentionMs` accepted: 719,162 days, those from 0001-01-01 to 1970-01-01. Not a
+ * business limit: it keeps the cutoff, now minus the retention, at or after the year 1 for any
+ * clock from 1970 on, so it is always a valid JavaScript date and Postgres timestamp, which a safe
+ * integer near its maximum would not be.
  */
-export const MAX_RETENTION_MS = 3650 * 24 * 60 * 60 * 1000;
+export const MAX_RETENTION_MS = 719_162 * 24 * 60 * 60 * 1000;
 const MAX_DUMP_PAGE = 500;
 /** Batches delivered to one subscription in one pass, so one busy subscriber cannot hold the runner. */
 const MAX_BATCHES_PER_PASS = 20;
@@ -243,7 +245,7 @@ function validateConfiguration<T>(config: PublisherConfig<T>): Result<void, Conf
     (!Number.isSafeInteger(retentionMs) || retentionMs < 1 || retentionMs > MAX_RETENTION_MS)
   )
     problems.push(
-      `the retention must be a positive whole number of milliseconds up to ${MAX_RETENTION_MS} (3,650 days), not ${String(retentionMs)}`,
+      `the retention must be a positive whole number of milliseconds up to ${MAX_RETENTION_MS} (719,162 days, so the cutoff is a valid date), not ${String(retentionMs)}`,
     );
   return problems.length === 0 ? ok(undefined) : err({ kind: 'invalid-configuration', problems });
 }

@@ -49,7 +49,7 @@ export interface EventExchangeConfig<Transaction> {
      * (`DEFAULT_RETENTION_MS`). It is how long the content of an event a subscriber discarded can
      * still be recovered from the log, and how long the personal data events carry lives there:
      * raising it keeps that data longer. The daily job can add up to a day. Anything but a
-     * positive whole number up to `MAX_RETENTION_MS` (3,650 days, so the cutoff is always a valid
+     * positive whole number up to `MAX_RETENTION_MS` (719,162 days, so the cutoff is always a valid
      * date) makes `createEventExchange` fail with `invalid-configuration`.
      */
     readonly retentionMs?: number;
