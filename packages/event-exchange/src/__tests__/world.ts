@@ -131,7 +131,13 @@ export interface World {
   readonly people: People;
   readonly copy: Copy;
   readonly publisher: EventExchange<MemoryTransaction>;
+  /** The subscriber now running: `restartSubscriber` replaces it. */
   readonly subscriber: EventExchange<MemoryTransaction>;
+  /**
+   * The subscriber stops and starts again with the same database, declaring its
+   * subscription anew: with or without the initial copy.
+   */
+  restartSubscriber(options: { readonly initialCopy?: boolean }): void;
   /** Saves people in one transaction of the publisher, recording their events last. */
   savePeople(...people: Person[]): Promise<void>;
   deletePerson(id: string): Promise<void>;
@@ -146,6 +152,8 @@ export function createWorld(
   options: {
     readonly allowList?: Readonly<Record<string, readonly string[]>>;
     readonly subscribedTypes?: readonly string[];
+    /** The subscriber's declaration: left out, it takes the initial copy. */
+    readonly initialCopy?: boolean;
   } = {},
 ): World {
   const clock = new ManualClock();
@@ -178,29 +186,33 @@ export function createWorld(
   })._unsafeUnwrap();
 
   const subscribedTypes = options.subscribedTypes ?? [PERSON_CHANGED, PERSON_DELETED];
-  const subscriber = createEventExchange<MemoryTransaction>({
-    application: SUBSCRIBER,
-    basePath: '/event-exchange',
-    callerIdentifier: testCallerIdentifier(known),
-    credentials: testCredentials(SUBSCRIBER),
-    reporter: subscriberReporter,
-    leases: new MemoryLeaseStore(),
-    clock,
-    fetch: network.fetch,
-    subscriber: {
-      baseUrl: SUBSCRIBER_URL,
-      publishers: { [PUBLISHER]: PUBLISHER_URL },
-      subscriptions: [
-        {
-          publisher: PUBLISHER,
-          eventTypes: [copy.changed, copy.deleted].filter((declared) =>
-            subscribedTypes.includes(declared.type),
-          ),
-        },
-      ],
-      store: subscriberStore,
-    },
-  })._unsafeUnwrap();
+  function startSubscriber(initialCopy: boolean | undefined): EventExchange<MemoryTransaction> {
+    return createEventExchange<MemoryTransaction>({
+      application: SUBSCRIBER,
+      basePath: '/event-exchange',
+      callerIdentifier: testCallerIdentifier(known),
+      credentials: testCredentials(SUBSCRIBER),
+      reporter: subscriberReporter,
+      leases: new MemoryLeaseStore(),
+      clock,
+      fetch: network.fetch,
+      subscriber: {
+        baseUrl: SUBSCRIBER_URL,
+        publishers: { [PUBLISHER]: PUBLISHER_URL },
+        subscriptions: [
+          {
+            publisher: PUBLISHER,
+            eventTypes: [copy.changed, copy.deleted].filter((declared) =>
+              subscribedTypes.includes(declared.type),
+            ),
+            ...(initialCopy === undefined ? {} : { initialCopy }),
+          },
+        ],
+        store: subscriberStore,
+      },
+    })._unsafeUnwrap();
+  }
+  let subscriber = startSubscriber(options.initialCopy);
 
   network.register(PUBLISHER_URL, publisher.handleRequest);
   network.register(SUBSCRIBER_URL, subscriber.handleRequest);
@@ -232,7 +244,13 @@ export function createWorld(
     people,
     copy,
     publisher,
-    subscriber,
+    get subscriber() {
+      return subscriber;
+    },
+    restartSubscriber({ initialCopy }) {
+      subscriber = startSubscriber(initialCopy);
+      network.register(SUBSCRIBER_URL, subscriber.handleRequest);
+    },
     savePeople: (...saved) =>
       inPublisherTransaction((transaction) =>
         saved.map((person) => people.save(transaction, person)),

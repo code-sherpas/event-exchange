@@ -83,6 +83,20 @@ export interface SubscriptionDeclaration<Transaction> {
   readonly publisher: string;
   /** Every type received from it, with its version. */
   readonly eventTypes: readonly SubscribedEventType<Transaction>[];
+  /**
+   * Whether the subscription starts by reading the current state of every aggregate of its
+   * types: `true` (the default) for one that keeps a copy, a projection; `false` for one
+   * that only reacts, which starts from the moment it is registered and never receives a
+   * state with `origin.kind === 'initial-copy'`. It decides how a subscription starts: one
+   * that is already active stays as it is, and taking a copy for it is unsubscribing and
+   * subscribing again.
+   */
+  readonly initialCopy?: boolean;
+}
+
+/** Whether the subscription starts with the initial copy: unless it says it does not. */
+function takesInitialCopy<Transaction>(declaration: SubscriptionDeclaration<Transaction>): boolean {
+  return declaration.initialCopy !== false;
 }
 
 export interface SubscriberConfig<Transaction> {
@@ -130,7 +144,7 @@ export interface Subscriber {
   readonly application: string;
   /**
    * One pass over the declared subscriptions that are not yet confirmed: subscribe, take
-   * the initial copy when it is new, activate. The runner calls it until all are confirmed.
+   * the initial copy when it is new and the declaration takes one, activate. The runner calls it until all are confirmed.
    */
   ensureSubscribed(lease?: LeaseGuard): ResultAsync<void, StoreFailure>;
   subscribingStates(): ReadonlyMap<string, SubscribingState>;
@@ -186,6 +200,10 @@ function validateConfiguration<T>(config: SubscriberConfig<T>): Result<void, Con
     publishers.add(declaration.publisher);
     if (declaration.eventTypes.length === 0)
       problems.push(`the subscription to "${declaration.publisher}" has no event types`);
+    if (declaration.initialCopy !== undefined && typeof declaration.initialCopy !== 'boolean')
+      problems.push(
+        `the subscription to "${declaration.publisher}" has an initialCopy that is not true or false`,
+      );
     const types = new Set<string>();
     for (const { type } of declaration.eventTypes) {
       if (!isEventTypeName(type))
@@ -376,6 +394,35 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
       .andThen(() => publisherClient.activate(declaration.publisher, subscriptionId));
   }
 
+  /**
+   * Starts the delivery of a subscription in initial copy: after reading the current state
+   * when it takes the initial copy, at once when it only reacts.
+   */
+  function startDelivery(
+    declaration: SubscriptionDeclaration<Transaction>,
+    subscriptionId: string,
+    lease: LeaseGuard,
+  ): ResultAsync<void, SubscribingFailure> {
+    return takesInitialCopy(declaration)
+      ? takeInitialCopy(declaration, subscriptionId, lease)
+      : publisherClient.activate(declaration.publisher, subscriptionId);
+  }
+
+  function newLocalSubscription(
+    id: string,
+    publisher: string,
+    types: readonly string[],
+  ): SubscriberSubscription {
+    return {
+      id,
+      publisher,
+      types,
+      lastReceivedPosition: 0,
+      revision: 1,
+      processing: { kind: 'running', health: { kind: 'healthy' } },
+    };
+  }
+
   type Attempt =
     { readonly kind: 'subscribed'; readonly id: string } | { readonly kind: 'again-now' };
 
@@ -390,28 +437,31 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
         store
           .findSubscriptionByPublisher(declaration.publisher)
           .andThen((local): ResultAsync<Attempt, SubscribingFailure> => {
+            const subscribed = { kind: 'subscribed' as const, id };
             switch (state) {
               case 'initial-copy': {
                 const prepared: ResultAsync<void, StoreFailure> =
                   local?.id === id
                     ? okAsync(undefined)
-                    : store.replaceSubscription({
-                        id,
-                        publisher: declaration.publisher,
-                        types,
-                        lastReceivedPosition: 0,
-                        revision: 1,
-                        processing: { kind: 'running', health: { kind: 'healthy' } },
-                      });
+                    : store.replaceSubscription(
+                        newLocalSubscription(id, declaration.publisher, types),
+                      );
                 return prepared
-                  .andThen(() => takeInitialCopy(declaration, id, lease))
-                  .map(() => ({ kind: 'subscribed' as const, id }));
+                  .andThen(() => startDelivery(declaration, id, lease))
+                  .map(() => subscribed);
               }
               case 'active':
               case 'stopped':
-                if (local?.id === id) return okAsync({ kind: 'subscribed' as const, id });
-                // The publisher delivers to a subscription this copy does not know: the
-                // copy was lost. Rebuild it: unsubscribe, and subscribe again at once.
+                if (local?.id === id) return okAsync(subscribed);
+                // The publisher delivers to a subscription this application does not know:
+                // what it had was lost. One that only reacts has no copy to rebuild, and
+                // subscribing again would drop what the publisher still has pending for
+                // it: it takes that subscription as its own and goes on from there.
+                if (!takesInitialCopy(declaration))
+                  return store
+                    .replaceSubscription(newLocalSubscription(id, declaration.publisher, types))
+                    .map(() => subscribed);
+                // One that keeps a copy rebuilds it: unsubscribe, and subscribe again at once.
                 return publisherClient
                   .unsubscribe(declaration.publisher, id)
                   .map(() => ({ kind: 'again-now' as const }));
