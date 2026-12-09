@@ -13,7 +13,7 @@ built yet; until it is, _reported_ is all that happens.
 
 **A reporter that fails stops nothing.** Every cell that reports hands the failure to the
 `FailureReporter` the same way, through `report` in `packages/event-exchange/src/reporting.ts`
-(lint refuses any other call). If the reporter throws, or returns a promise that rejects, the
+(lint refuses reading `report` anywhere else). If the reporter throws, or returns a promise that rejects, the
 cell does everything else it says — the state is saved, the pass finishes, the runner keeps
 running — and the failure that could not be reported goes to standard error together with what
 the reporter threw or rejected with. Nothing waits for the reporter. The cells are in

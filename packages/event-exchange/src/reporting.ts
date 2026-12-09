@@ -19,19 +19,23 @@ function reporterFailed(cause: unknown): ReporterFailure {
   return { kind: 'reporter-failed', cause };
 }
 
-/**
- * Writes to standard error what could not be reported: on its own when there is no
- * reporter to hand it to, or with why the reporter failed on it.
- */
-export function reportToStandardError(failure: ReportedFailure, reporterFailure?: unknown): void {
-  if (reporterFailure === undefined) console.error('event-exchange:', failure);
-  else console.error('event-exchange: the failure reporter failed on', failure, reporterFailure);
+/** Writes to standard error a failure there is no reporter to hand to. */
+export function reportToStandardError(failure: ReportedFailure): void {
+  console.error('event-exchange:', failure);
+}
+
+/** Writes to standard error a failure the reporter failed on, with what it threw or rejected with. */
+function reporterFailedOn(failure: ReportedFailure, reporterFailure: unknown): void {
+  console.error('event-exchange: the failure reporter failed on', failure, reporterFailure);
 }
 
 /** The same, as a result: a standard error that cannot be written to fails nothing else. */
-const writeToStandardError = Result.fromThrowable(reportToStandardError, reporterFailed);
+const writeToStandardError = Result.fromThrowable(reporterFailedOn, reporterFailed);
 
-/** For a component used without the application's reporter: everything goes to standard error. */
+/**
+ * For a component used without the application's reporter, such as `toNodeListener` called
+ * on its own: everything goes to standard error.
+ */
 export const standardErrorReporter: FailureReporter = { report: reportToStandardError };
 
 function isPromiseLike(value: unknown): value is PromiseLike<unknown> {

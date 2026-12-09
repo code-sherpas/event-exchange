@@ -2,6 +2,7 @@ import { errAsync } from 'neverthrow';
 import { afterEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 import { toEnvelope, type LoggedEvent } from './events.js';
 import type { ReportedFailure, StoreFailure } from './ports.js';
+import { report } from './reporting.js';
 import { createRunner } from './runner.js';
 import { PERMANENT_WAITS_MS } from './subscriptions.js';
 import { ManualClock, MemoryLeaseStore } from './testing/index.js';
@@ -442,5 +443,39 @@ describe('a runner whose reporter fails', () => {
       expect(passes).toBeGreaterThan(10);
     });
     await expect(runner.stop()).resolves.toBeUndefined();
+  });
+});
+
+describe('report', () => {
+  it.each([
+    [
+      'throws nothing in particular',
+      function throwsUndefined(): void {
+        throw undefined;
+      },
+    ],
+    [
+      'rejects with nothing',
+      function rejectsWithNothing(): Promise<void> {
+        return Promise.reject(undefined);
+      },
+    ],
+  ])('says the reporter failed even when it %s', async (_situation, failing) => {
+    silenceStandardError();
+    const failure: ReportedFailure = {
+      kind: 'credentials-rejected',
+      towards: SUBSCRIBER,
+      message: 'refused',
+    };
+
+    report({ report: failing }, failure);
+
+    await vi.waitFor(function reachesStandardError() {
+      expect(standardError).toHaveBeenCalledWith(
+        'event-exchange: the failure reporter failed on',
+        failure,
+        undefined,
+      );
+    });
   });
 });
