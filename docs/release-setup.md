@@ -70,10 +70,13 @@ JSON
 
 ## 2. The release app
 
-Install the organization's release GitHub App — the one `pharos-tokens` uses — on
-`code-sherpas/event-exchange`, and add its two secrets to the repository's Actions secrets:
-`RELEASE_APP_ID` and `RELEASE_APP_PRIVATE_KEY`. They are what lets the «Version packages» pull
-request run the checks the merge queue needs.
+The organization's release GitHub App, `code-sherpas-releases`, is installed for every
+repository of the organization. The workflow names it by its client id,
+`Iv23lieM49a0M6cNMdHW`, written in `release.yml` as `pharos-react` does: it is a public
+identifier, not a credential. The one secret is its private key: add
+`RELEASE_APP_PRIVATE_KEY` to this repository's Actions secrets, with the same value
+`pharos-react` uses. It is what lets the «Version packages» pull request run the checks the
+merge queue needs.
 
 ## 3. npm
 

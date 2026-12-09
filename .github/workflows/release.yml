@@ -23,7 +23,9 @@ jobs:
         id: app-token
         uses: actions/create-github-app-token@v3
         with:
-          app-id: ${{ secrets.RELEASE_APP_ID }}
+          # Client ID of the code-sherpas-releases GitHub App, as in pharos-react. It is a
+          # public identifier, not a credential: the private key below is the secret.
+          client-id: Iv23lieM49a0M6cNMdHW
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
 
       - uses: actions/checkout@v6
