@@ -89,6 +89,20 @@ function event(position: number, subject: string): LoggedEvent {
   };
 }
 
+/** A subscriber that only reacts, with one event received that its handler keeps retrying. */
+async function withAnEventNotProcessed(errorTracking: 'throws' | 'rejects'): Promise<World> {
+  const world = createWorld({ errorTracking, initialCopy: false });
+  await world.settle();
+  world.copy.failWith = { kind: 'transient', reason: 'the database is busy' };
+  await world.subscriber.subscriber?.receive(PUBLISHER, {
+    subscription: localSubscription(world).id,
+    events: [toEnvelope(event(1, 'ana'))],
+  });
+  await subscriberPass(world);
+  expect(world.subscriberStore.inboxes.get(localSubscription(world).id)).toHaveLength(1);
+  return world;
+}
+
 interface Row {
   /** Where the library reports it. */
   readonly site: string;
@@ -404,6 +418,44 @@ const whereReported: { readonly [Kind in ReportedFailure['kind']]: readonly Row[
           person: { id: 'ana', name: 'Ana' },
           version: 2,
         });
+      },
+    },
+  ],
+  'unprocessed-events-discarded': [
+    {
+      site: 'the subscriber, replacing a subscription with events in its inbox',
+      async arrange(errorTracking) {
+        const world = await withAnEventNotProcessed(errorTracking);
+        // The publisher lost its side: at the next start it creates another one.
+        world.publisherStore.subscriptions.clear();
+        world.restartSubscriber({ initialCopy: false });
+        return world;
+      },
+      async provoke(world) {
+        await subscriberPass(world);
+      },
+      reporter: (world) => world.subscriberReporter,
+      then(world) {
+        const replaced = [...world.subscriberStore.subscriptions.keys()];
+        expect(replaced).toEqual([world.subscriptionId()]);
+        expect(world.subscriberStore.inboxes.get(world.subscriptionId())).toEqual([]);
+        expect(world.subscriberStore.inboxes.size).toBe(1);
+      },
+    },
+    {
+      site: 'the subscriber, unsubscribing with events in its inbox',
+      arrange: withAnEventNotProcessed,
+      async provoke(world) {
+        const unsubscribed = await world.subscriber.commandLine([
+          'unsubscribe',
+          localSubscription(world).id,
+        ]);
+        expect(unsubscribed.exitCode).toBe(0);
+      },
+      reporter: (world) => world.subscriberReporter,
+      then(world) {
+        expect(world.subscriberStore.subscriptions.size).toBe(0);
+        expect(world.subscriberStore.inboxes.size).toBe(0);
       },
     },
   ],
