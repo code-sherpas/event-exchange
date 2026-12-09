@@ -526,28 +526,35 @@ describe('what the review found', () => {
     expect(outcome._unsafeUnwrap()._unsafeUnwrapErr()).toMatchObject({ kind: 'invalid-request' });
   });
 
-  it('forgets a credential the other application refused, so the next call asks for a new one', async () => {
-    const forgotten: string[] = [];
-    const client = createHttpSubscriberClient({
-      credentials: {
-        authorizationFor: () => okAsync('Bearer refused'),
-        forget: (application) => {
-          forgotten.push(application);
-          return okAsync(undefined);
+  it.each([
+    ['expired-token', true],
+    ['invalid-token', true],
+    ['unknown-application', false],
+    ['wrong-audience', false],
+    ['person-token', false],
+  ])(
+    'after a refusal for %s, forgets the credential only if a new one could fix it: %s',
+    async (code, forgets) => {
+      const forgotten: string[] = [];
+      const client = createHttpSubscriberClient({
+        credentials: {
+          authorizationFor: () => okAsync('Bearer refused'),
+          forget: (application) => {
+            forgotten.push(application);
+            return okAsync(undefined);
+          },
         },
-      },
-      fetch: async () =>
-        new Response(JSON.stringify({ error: { code: 'expired-token', message: 'old' } }), {
-          status: 401,
-        }),
-    });
-    const outcome = await client.deliver(
-      { subscriber: SUBSCRIBER, deliveryUrl: `${SUBSCRIBER_URL}/v1/deliveries` },
-      { subscriptionId: '6f1c2b9a-8e4d-4f30-92ab-45cd00000000', events: [] },
-    );
-    expect(outcome._unsafeUnwrapErr()).toMatchObject({ kind: 'credentials-rejected' });
-    expect(forgotten).toEqual([SUBSCRIBER]);
-  });
+        fetch: async () =>
+          new Response(JSON.stringify({ error: { code, message: 'no' } }), { status: 401 }),
+      });
+      const outcome = await client.deliver(
+        { subscriber: SUBSCRIBER, deliveryUrl: `${SUBSCRIBER_URL}/v1/deliveries` },
+        { subscriptionId: '6f1c2b9a-8e4d-4f30-92ab-45cd00000000', events: [] },
+      );
+      expect(outcome._unsafeUnwrapErr()).toMatchObject({ kind: 'credentials-rejected' });
+      expect(forgotten).toEqual(forgets ? [SUBSCRIBER] : []);
+    },
+  );
 
   it('refuses a batch size a subscriber would refuse', () => {
     const created = createEventExchange<MemoryTransaction>({

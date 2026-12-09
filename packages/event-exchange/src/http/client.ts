@@ -22,6 +22,8 @@ const DEFAULT_TIMEOUT_MS = 15_000;
 
 type Answer = { readonly status: number; readonly body: unknown };
 
+const TOKEN_REFUSALS_A_NEW_TOKEN_FIXES: readonly string[] = ['expired-token', 'invalid-token'];
+
 const parseJson = Result.fromThrowable(
   (text: string): unknown => JSON.parse(text),
   () => 'not-json' as const,
@@ -85,13 +87,18 @@ function call(
     .andThen((answer): ResultAsync<Answer, CallFailure> => {
       if (answer.status >= 200 && answer.status < 300) return okAsync(answer);
       const { code, message } = errorOf(answer.body);
-      if (answer.status === 401)
-        return config.credentials.forget(target).andThen(() =>
-          errAsync<Answer, CallFailure>({
-            kind: 'credentials-rejected',
-            message: `${target} refused the credentials: ${code}: ${message}`,
-          }),
-        );
+      if (answer.status === 401) {
+        const rejected = errAsync<Answer, CallFailure>({
+          kind: 'credentials-rejected',
+          message: `${target} refused the credentials: ${code}: ${message}`,
+        });
+        // Only a refusal a new token can fix forgets the stored one. Asking for a token on
+        // every refusal of a misconfiguration — an unknown application, another audience —
+        // would spend the provider's monthly quota on retries that cannot succeed.
+        return TOKEN_REFUSALS_A_NEW_TOKEN_FIXES.includes(code)
+          ? config.credentials.forget(target).andThen(() => rejected)
+          : rejected;
+      }
       if (answer.status >= 500 || answer.status === 429 || answer.status === 408)
         return errAsync({
           kind: 'unreachable',
