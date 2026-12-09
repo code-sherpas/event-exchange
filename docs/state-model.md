@@ -83,7 +83,13 @@ processing an event and deleting it from the inbox commit together; nothing is e
   malformed token, an invalid one (signature, issuer), an expired one, one for another audience,
   a person's token, or an application nobody listed; or 503 when the keys cannot be fetched.
   On every route, a body that is not JSON is refused (400) and a database that does not answer
-  is 503, which the caller retries.
+  is 503, which the caller retries. Through `nodeListener`, before the caller is identified, a
+  request that cannot be read as one is refused with its reason and not reported — it is the
+  caller's mistake: a `Host` that is not a host, or a target that is not a URL (400,
+  `malformed-request`); a method a `Request` cannot carry, such as `TRACE` (405,
+  `method-not-allowed`). A handler that throws or rejects instead of answering is a 500
+  (`internal-error`). Either way the process keeps serving; the cells are in
+  `http/node.test.ts`.
 - **Subscribe**: created (201); already existed (200); refused for an invalid request — no
   types, a delivery URL that is not HTTPS (400) — not authorized (403), unknown type (400) or
   different types (409); the publisher not answering (transient, retried).
