@@ -202,11 +202,18 @@ processing an event and deleting it from the inbox commit together; nothing is e
 
 ## Time
 
-| Event                                                                    | Effect                                                                |
-| ------------------------------------------------------------------------ | --------------------------------------------------------------------- |
-| A queue has failed for an hour                                           | Reported once per failing streak                                      |
-| A subscription has been in initial copy for 24 hours                     | Reported once                                                         |
-| An event accepted by every subscription of its type is older than 7 days | Deleted by the daily job                                              |
-| A token is within 5 minutes of expiring                                  | Renewed instead of used                                               |
-| A third of the runner's lease (10 s) has gone by during a pass           | The pass renews it before its next batch, page or event               |
-| The runner's lease expires (30 s without renewal)                        | Another instance may take it; a pass that finds it lost stops at once |
+| Event                                                                                                                      | Effect                                                                                       |
+| -------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| A queue has failed for an hour                                                                                             | Reported once per failing streak                                                             |
+| A subscription has been in initial copy for 24 hours                                                                       | Reported once                                                                                |
+| An event accepted by every subscription of its type is older than the retention (`retentionMs`, 30 days unless configured) | Deleted by the daily job, so up to a day later; one some subscription has not accepted stays |
+| A token is within 5 minutes of expiring                                                                                    | Renewed instead of used                                                                      |
+| A third of the runner's lease (10 s) has gone by during a pass                                                             | The pass renews it before its next batch, page or event                                      |
+| The runner's lease expires (30 s without renewal)                                                                          | Another instance may take it; a pass that finds it lost stops at once                        |
+
+The retention is the publisher's `retentionMs`, counted from when the event was recorded: a
+positive whole number of milliseconds, 30 days (`DEFAULT_RETENTION_MS`) when left out; anything
+else is refused at start, as a configuration error. It is how long the content of an event a
+subscriber discarded — with an inbox lost when its subscription was replaced or unsubscribed —
+can still be recovered from the publisher's log, the only place it is left, and how long the
+personal data events carry lives there.
