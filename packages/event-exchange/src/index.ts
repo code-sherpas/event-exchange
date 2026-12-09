@@ -88,6 +88,7 @@ export {
 } from './subscriptions.js';
 export { continueTrace, currentTraceparent } from './trace.js';
 export {
+  MAX_GATHERED_ERRORS,
   describeError,
   redactError,
   summarizeError,

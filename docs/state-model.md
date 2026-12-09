@@ -148,7 +148,9 @@ reaches the application's code and nothing else:
   The failure carries no text of an error the library did not make. Of the origin, decided by
   David on 2026-12-09, what goes to error tracking goes through `redactError`: the class, the
   code and the stack frames of the error and of every `cause` and every error an
-  `AggregateError` gathers, never a message nor a stack's first line (`Name: message`). It is
+  `AggregateError` gathers, never a message: a stack's first lines (`Name: message`, with
+  every line of the message) are dropped by count, and of each frame only a function name and
+  a file location that read as such are kept, anything else `<redacted>`. It is
   the rule for every application's reporter, identity-web-service's and
   alexandria-web-application's included. When the reporter fails, the failure goes to
   standard error with the class and code of what the reporter threw — never its text, which can

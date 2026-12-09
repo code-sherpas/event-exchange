@@ -1,7 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { errAsync } from 'neverthrow';
 import { toEnvelope, type LoggedEvent } from './events.js';
-import { describeError, redactError, summarizeError } from './foreign-errors.js';
+import {
+  MAX_GATHERED_ERRORS,
+  describeError,
+  redactError,
+  summarizeError,
+} from './foreign-errors.js';
 import type { FailureOrigin, ReportedFailure, StoreFailure } from './ports.js';
 import { report } from './reporting.js';
 import { createRunner } from './runner.js';
@@ -388,6 +393,40 @@ describe('what error tracking may receive of the origin', () => {
     expect(serialized(error)).not.toContain('at home');
   });
 
+  it.each([
+    ['with a position', `the person\n    at ${EMAIL}:1:2`],
+    ['ending in a time', `the person\nat ${EMAIL} 2026-12-09T10:30:00`],
+    ['naming an anonymous place', `the person\n  at ${EMAIL} (<anonymous>)`],
+    ['naming an index', `the person\n  at ${EMAIL} (index 3)`],
+  ])('leaves out a line of the message that has the shape of a frame, %s', (_shape, message) => {
+    const error = new Error(message);
+    expect(serialized(error)).not.toContain(EMAIL);
+    expect(redactError(error).frames.length).toBeGreaterThan(0);
+  });
+
+  it('leaves out a function name or a location that does not read as one', () => {
+    const named = {
+      [EMAIL]() {
+        throw new Error('no');
+      },
+    };
+    let thrown: unknown;
+    try {
+      named[EMAIL]();
+    } catch (error) {
+      thrown = error;
+    }
+    expect(String((thrown as Error).stack)).toContain(EMAIL);
+    expect(serialized(thrown)).not.toContain(EMAIL);
+    expect(redactError(thrown).frames[0]).toMatch(/^at <redacted> \(/);
+
+    const located = new Error('no');
+    Object.defineProperty(located, 'stack', {
+      value: `Error: no\n    at fn (file:///app/x.js?email=${EMAIL}:1:2)\n    at data:text/javascript,${EMAIL}:1:2`,
+    });
+    expect(redactError(located).frames).toEqual(['at fn (<redacted>)', 'at <redacted>']);
+  });
+
   it('does the same with its cause, and the cause of its cause', () => {
     const error = new Error('could not keep the person', {
       cause: new Error('the write failed', { cause: new DatabaseError() }),
@@ -433,6 +472,40 @@ describe('what error tracking may receive of the origin', () => {
     const second = new Error(EMAIL, { cause: first });
     Object.assign(first, { cause: second });
     expect(serialized(first)).not.toContain(EMAIL);
+  });
+
+  it('keeps at most MAX_GATHERED_ERRORS gathered errors, saying how many it left out', () => {
+    const error = new AggregateError(
+      Array.from({ length: MAX_GATHERED_ERRORS + 5 }, () => new DatabaseError()),
+      EMAIL,
+    );
+    const redacted = redactError(error);
+    expect(redacted.errors).toHaveLength(MAX_GATHERED_ERRORS);
+    expect(redacted.omittedErrors).toBe(5);
+  });
+
+  it.each([
+    [
+      'its prototype cannot be read',
+      new Proxy(new Error(EMAIL), {
+        getPrototypeOf() {
+          throw new Error(EMAIL);
+        },
+      }),
+    ],
+    [
+      'it gathers a revoked proxy',
+      (() => {
+        const { proxy, revoke } = Proxy.revocable<unknown[]>([], {});
+        revoke();
+        const error = new AggregateError([], EMAIL);
+        Object.defineProperty(error, 'errors', { value: proxy });
+        return error;
+      })(),
+    ],
+  ])('never throws when %s', (_situation, hostile) => {
+    expect(() => redactError(hostile)).not.toThrow();
+    expect(serialized(hostile)).not.toContain(EMAIL);
   });
 
   it('never throws on an error that throws when it is read', () => {

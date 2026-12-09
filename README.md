@@ -729,8 +729,10 @@ at hand, comes to your reporter apart, as the second argument of `report(failure
 `origin.error` is what the store or your handler threw, as it was, message and detail included,
 for your own diagnosis. **What goes to error tracking of it goes through `redactError`**: the
 class, the code and the stack frames of the error and of every `cause` and every error an
-`AggregateError` gathers — never a message, nor the first line of a stack (`Name: message`),
-which can carry the value. That is the rule for every application that uses the library,
+`AggregateError` gathers (the first 20, `MAX_GATHERED_ERRORS`) — never a message: the lines a
+stack starts with, `Name: message` and every line the message adds, are dropped by count, and of
+each frame only a function name and a file location that read as such are kept, anything else
+written `<redacted>`. That is the rule for every application that uses the library,
 identity-web-service and alexandria-web-application included:
 
 ```ts

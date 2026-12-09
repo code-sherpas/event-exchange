@@ -78,67 +78,105 @@ export function describeError(error: unknown): string {
 /**
  * What error tracking may receive of an error the library did not make — the `origin` of a
  * report: its class and code, the frames of its stack, and the same of its `cause` and, for an
- * `AggregateError`, of each of its `errors`. Never a message: not the error's, not the first
- * line of its stack (`Name: message`), not the lines a message that spans several adds, not
- * those of the errors it wraps. Plain data, ready to serialize.
+ * `AggregateError`, of the errors it gathers. Never a message: the first lines of a stack,
+ * `Name: message` and whatever lines a message that spans several adds, are dropped by count
+ * before any frame is read, and of each frame only a function name that reads as one and a
+ * location that reads as a file's are kept. Plain data, ready to serialize.
  */
 export interface RedactedError extends ErrorSummary {
-  /** The frames of its stack (`at fn (file:line:col)`), without anything else: empty when it has none. */
+  /**
+   * The frames of its stack, `at fn (file:///app/x.js:12:5)` or `at file:///app/x.js:12:5`:
+   * empty when it has none. A name or a location that does not read as one is `<redacted>`.
+   */
   readonly frames: readonly string[];
   /** The same, of its `cause`, when it has one. */
   readonly cause?: RedactedError;
-  /** The same, of each error an `AggregateError` gathers. */
+  /** The same, of the first {@link MAX_GATHERED_ERRORS} errors an `AggregateError` gathers. */
   readonly errors?: readonly RedactedError[];
+  /** How many gathered errors `errors` leaves out, when it leaves any. */
+  readonly omittedErrors?: number;
 }
 
-/**
- * A frame of a V8 stack, as Node writes it: `at`, then where, ending in a position
- * (`file:12:5`, with or without its parentheses), `<anonymous>`, `native` or `index 0`. Every
- * other line can be a message's.
- */
-const FRAME = /^\s*at \S.*(?::\d+:\d+\)?|<anonymous>\)?|\(native\)|\(index \d+\))$/;
+/** The most errors of an `AggregateError` kept, at each level, so the output stays bounded. */
+export const MAX_GATHERED_ERRORS = 20;
 
 /** How deep the causes and the gathered errors are followed: a chain longer than this is cut. */
 const MAX_DEPTH = 8;
+
+/** A frame line, as V8 writes it: `at `, an optional function name, then where. */
+const FRAME_LINE = /^\s*at (?:(.*?) \((.*)\)|(.*))$/;
+
+/** A function name as code writes one: `fn`, `Class.method`, `async fn`, `new Class`, `fn [as alias]`. */
+const FUNCTION_NAME =
+  /^(?:async |new )?[A-Za-z_$][\w$]*(?:\.(?:<anonymous>|[A-Za-z_$][\w$]*))*(?: \[as [A-Za-z_$][\w$]*\])?$/;
+
+/** A location in a file or a built-in module, with its line and column: no query, no `data:`. */
+const LOCATION =
+  /^(?:(?:file|node):\/{0,3}|\/|[A-Za-z]:\\)[\w./\\@+-]*(?::\d+:\d+)?$|^(?:native|<anonymous>|index \d+)$/;
+
+const REDACTED = '<redacted>';
+
+function redactFrame(line: string): string | undefined {
+  const parts = FRAME_LINE.exec(line);
+  if (parts === null) return undefined;
+  const [, name, within, bare] = parts;
+  const where = within ?? bare ?? '';
+  const location = LOCATION.test(where) ? where : REDACTED;
+  if (name === undefined) return `at ${location}`;
+  return `at ${FUNCTION_NAME.test(name) ? name : REDACTED} (${location})`;
+}
+
+/** How many lines the stack's header takes: `Name: message`, with every line of the message. */
+function headerLines(error: object): number {
+  const { name, message } = error as { name?: unknown; message?: unknown };
+  const header = `${typeof name === 'string' ? name : ''}: ${typeof message === 'string' ? message : ''}`;
+  return header.split('\n').length;
+}
 
 function framesOf(error: unknown): readonly string[] {
   if (typeof error !== 'object' || error === null) return [];
   const stack: unknown = (error as { stack?: unknown }).stack;
   if (typeof stack !== 'string') return [];
-  return stack
-    .split('\n')
-    .filter((line) => FRAME.test(line))
-    .map((line) => line.trim());
+  const lines = stack.split('\n');
+  // The header goes by count, whatever its lines look like: one can have the shape of a frame.
+  return lines.slice(headerLines(error)).flatMap(function frameOrNothing(line) {
+    return redactFrame(line) ?? [];
+  });
 }
+
+const UNREADABLE_ERROR: RedactedError = { className: 'unreadable', frames: [] };
 
 function redactWithin(error: unknown, depth: number, seen: Set<unknown>): RedactedError {
   const summary = summarizeError(error);
-  const frames = readFrames(error).unwrapOr([]);
+  const frames = framesOf(error);
   if (typeof error !== 'object' || error === null || depth >= MAX_DEPTH || seen.has(error))
     return { ...summary, frames };
   seen.add(error);
-  const cause = readField(error, 'cause').unwrapOr(undefined);
-  const gathered = readField(error, 'errors').unwrapOr(undefined);
+  const { cause } = error as { cause?: unknown };
+  const gathered: unknown = error instanceof AggregateError ? error.errors : undefined;
+  const all: readonly unknown[] = Array.isArray(gathered) ? gathered : [];
+  const kept = all.slice(0, MAX_GATHERED_ERRORS);
   return {
     ...summary,
     frames,
-    ...(cause === undefined ? {} : { cause: redactWithin(cause, depth + 1, seen) }),
-    ...(error instanceof AggregateError && Array.isArray(gathered)
-      ? {
-          errors: gathered.map(function redactGathered(each: unknown) {
-            return redactWithin(each, depth + 1, seen);
+    ...(cause === undefined ? {} : { cause: redactSafely(cause, depth + 1, seen) }),
+    ...(gathered === undefined
+      ? {}
+      : {
+          errors: kept.map(function redactGathered(each) {
+            return redactSafely(each, depth + 1, seen);
           }),
-        }
-      : {}),
+        }),
+    ...(all.length > kept.length ? { omittedErrors: all.length - kept.length } : {}),
   };
 }
 
-const readFrames = Result.fromThrowable(framesOf, () => 'unreadable' as const);
+const redactReadable = Result.fromThrowable(redactWithin, () => UNREADABLE_ERROR);
 
-const readField = Result.fromThrowable(
-  (error: object, field: 'cause' | 'errors'): unknown => (error as Record<string, unknown>)[field],
-  () => 'unreadable' as const,
-);
+/** The same, never throwing: what cannot be read — a getter, a proxy — is `unreadable`. */
+function redactSafely(error: unknown, depth: number, seen: Set<unknown>): RedactedError {
+  return redactReadable(error, depth, seen).unwrapOr(UNREADABLE_ERROR);
+}
 
 /**
  * What an application's reporter sends to error tracking of the `origin` it is handed: the
@@ -146,5 +184,5 @@ const readField = Result.fromThrowable(
  * any of them says. It never throws.
  */
 export function redactError(error: unknown): RedactedError {
-  return redactWithin(error, 0, new Set());
+  return redactSafely(error, 0, new Set());
 }
