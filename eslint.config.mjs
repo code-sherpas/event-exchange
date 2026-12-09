@@ -36,10 +36,18 @@ export default [
         'error',
         { selector: 'SwitchCase[test=null]', message: 'Branch exhaustively; no `default`.' },
         {
-          // Reading `report` at all, so a call through a cast or an alias is caught too.
+          // Reading `report` at all, so a call through a cast is caught too.
           selector: "MemberExpression[property.name='report']",
           message:
             "Call the reporter through `report(reporter, failure)` from 'reporting.js': a reporter that fails must not stop what reports.",
+        },
+        {
+          selector: "MemberExpression[computed=true][property.value='report']",
+          message: "Call the reporter through `report(reporter, failure)` from 'reporting.js'.",
+        },
+        {
+          selector: "ObjectPattern > Property[key.name='report']",
+          message: "Call the reporter through `report(reporter, failure)` from 'reporting.js'.",
         },
       ],
     },
