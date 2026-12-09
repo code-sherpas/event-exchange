@@ -53,6 +53,12 @@ export interface EventExchangeConfig<Transaction> {
   readonly ids?: IdGenerator;
   readonly intervalMs?: number;
   readonly httpTimeoutMs?: number;
+  /**
+   * The largest request body, in bytes, this application's routes read; larger is refused
+   * with 413. 16 MiB when left out (`DEFAULT_MAX_REQUEST_BODY_BYTES`). A subscriber of a
+   * publisher whose aggregates are large raises it, or that publisher's queue stops.
+   */
+  readonly maxRequestBodyBytes?: number;
   readonly fetch?: typeof fetch;
 }
 
@@ -79,9 +85,19 @@ export interface EventExchange<Transaction> {
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+function checkMaxRequestBodyBytes(value: number | undefined): Result<void, ConfigurationError> {
+  if (value === undefined || (Number.isSafeInteger(value) && value > 0)) return ok(undefined);
+  return err({
+    kind: 'invalid-configuration',
+    problems: [`maxRequestBodyBytes must be a positive whole number of bytes, not ${value}`],
+  });
+}
+
 export function createEventExchange<Transaction>(
   config: EventExchangeConfig<Transaction>,
 ): Result<EventExchange<Transaction>, ConfigurationError> {
+  const checked = checkMaxRequestBodyBytes(config.maxRequestBodyBytes);
+  if (checked.isErr()) return err(checked.error);
   const http = {
     credentials: config.credentials,
     ...(config.httpTimeoutMs === undefined ? {} : { timeoutMs: config.httpTimeoutMs }),
@@ -170,6 +186,9 @@ export function createEventExchange<Transaction>(
   const handleRequest = createRequestHandler({
     basePath: config.basePath,
     callerIdentifier: config.callerIdentifier,
+    ...(config.maxRequestBodyBytes === undefined
+      ? {}
+      : { maxRequestBodyBytes: config.maxRequestBodyBytes }),
     ...(publisher === undefined ? {} : { publisher }),
     ...(subscriber === undefined ? {} : { subscriber }),
   });

@@ -1,0 +1,351 @@
+import { createServer, type Server } from 'node:http';
+import { connect, type AddressInfo } from 'node:net';
+import { afterEach, describe, expect, it } from 'vitest';
+import { createEventExchange } from '../exchange.js';
+import { toEnvelope } from '../events.js';
+import { PERMANENT_WAITS_MS } from '../subscriptions.js';
+import {
+  MemoryLeaseStore,
+  MemorySubscriberStore,
+  RecordingReporter,
+  testCallerIdentifier,
+  testCredentials,
+} from '../testing/index.js';
+import {
+  PUBLISHER,
+  SUBSCRIBER,
+  SUBSCRIBER_URL,
+  createWorld,
+  type World,
+} from '../__tests__/world.js';
+import { toNodeListener } from './node.js';
+import {
+  DEFAULT_MAX_REQUEST_BODY_BYTES,
+  createRequestHandler,
+  type RequestHandler,
+} from './server.js';
+
+/*
+ * The largest body a route reads (David, 2026-12-09): over it, 413 with its reason, and the
+ * reading stops there. The cells are in docs/state-model.md, «A call to a route».
+ */
+
+const LIMIT = 10_000;
+const AS_PUBLISHER = `Bearer test-application ${PUBLISHER}`;
+const AS_SUBSCRIBER = `Bearer test-application ${SUBSCRIBER}`;
+
+const TOO_LARGE = {
+  error: {
+    code: 'body-too-large',
+    message: `the body is larger than the ${LIMIT} bytes this application accepts (maxRequestBodyBytes)`,
+  },
+};
+
+/** The subscriber of `world`, answering with the limit under test. */
+function subscriberWithLimit(world: World, maxRequestBodyBytes = LIMIT): RequestHandler {
+  const subscriber = world.subscriber.subscriber;
+  if (subscriber === undefined) throw new Error('no subscriber');
+  return createRequestHandler({
+    basePath: '/event-exchange',
+    callerIdentifier: testCallerIdentifier([PUBLISHER, SUBSCRIBER]),
+    subscriber,
+    maxRequestBodyBytes,
+  });
+}
+
+function publisherWithLimit(world: World): RequestHandler {
+  const publisher = world.publisher.publisher;
+  if (publisher === undefined) throw new Error('no publisher');
+  return createRequestHandler({
+    basePath: '/event-exchange',
+    callerIdentifier: testCallerIdentifier([PUBLISHER, SUBSCRIBER]),
+    publisher,
+    maxRequestBodyBytes: LIMIT,
+  });
+}
+
+/** A body that never ends, in chunks of `chunkBytes`, that says how much of it was pulled and whether it was let go. */
+function endlessBody(chunkBytes: number) {
+  const observed = { pulledBytes: 0, cancelled: false };
+  const stream = new ReadableStream<Uint8Array>(
+    {
+      pull(controller) {
+        observed.pulledBytes += chunkBytes;
+        controller.enqueue(new Uint8Array(chunkBytes).fill(0x20));
+      },
+      cancel() {
+        observed.cancelled = true;
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  return { stream, observed };
+}
+
+function deliveryRequest(
+  body: string | ReadableStream<Uint8Array>,
+  headers: Record<string, string> = {},
+): Request {
+  return new Request(`${SUBSCRIBER_URL}/v1/deliveries`, {
+    method: 'POST',
+    headers: { authorization: AS_PUBLISHER, 'content-type': 'application/json', ...headers },
+    body,
+    duplex: 'half',
+  } as RequestInit);
+}
+
+/** The next delivery the publisher would send, as the bytes it would send, padded with spaces to `bytes`. */
+async function nextDeliveryOf(world: World, bytes: number): Promise<string> {
+  await world.settle();
+  await world.savePeople({ id: 'ana', name: 'Ana' });
+  const last = world.publisherStore.log[world.publisherStore.log.length - 1];
+  if (last === undefined) throw new Error('nothing recorded');
+  const body = JSON.stringify({
+    subscription: world.subscriptionId(),
+    events: [toEnvelope(last)],
+  });
+  if (Buffer.byteLength(body) > bytes) throw new Error('the delivery is already larger');
+  return body.padEnd(bytes, ' ');
+}
+
+describe('a body over the limit', () => {
+  it('is refused with 413 and its reason, without reading any of it, when Content-Length already passes it', async () => {
+    const world = createWorld();
+    const { stream, observed } = endlessBody(1000);
+
+    const answer = await subscriberWithLimit(world)(
+      deliveryRequest(stream, { 'content-length': String(LIMIT + 1) }),
+    );
+
+    expect(answer.status).toBe(413);
+    expect(await answer.json()).toEqual(TOO_LARGE);
+    expect(observed.pulledBytes).toBe(0);
+  });
+
+  it('is refused with 413 as soon as a body without Content-Length passes it, and the rest is never read', async () => {
+    const world = createWorld();
+    const { stream, observed } = endlessBody(1000);
+
+    const answer = await subscriberWithLimit(world)(deliveryRequest(stream));
+
+    expect(answer.status).toBe(413);
+    expect(await answer.json()).toEqual(TOO_LARGE);
+    // It stops at the chunk that passes the limit, and lets the stream go.
+    expect(observed.pulledBytes).toBe(LIMIT + 1000);
+    expect(observed.cancelled).toBe(true);
+  });
+
+  it('is refused on the publisher too: subscribing with a body over the limit creates nothing', async () => {
+    const world = createWorld();
+    const answer = await publisherWithLimit(world)(
+      new Request('https://people.test/event-exchange/v1/subscriptions', {
+        method: 'POST',
+        headers: { authorization: AS_SUBSCRIBER, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          types: ['person.changed.v1'],
+          deliveryUrl: `${SUBSCRIBER_URL}/v1/deliveries`,
+        }).padEnd(LIMIT + 1, ' '),
+      }),
+    );
+
+    expect(answer.status).toBe(413);
+    expect(await answer.json()).toEqual(TOO_LARGE);
+    expect(world.publisherStore.subscriptions.size).toBe(0);
+  });
+
+  it('is not looked at before the caller is identified: someone unidentified gets 401', async () => {
+    const world = createWorld();
+    const { stream } = endlessBody(1000);
+
+    const answer = await subscriberWithLimit(world)(
+      deliveryRequest(stream, { authorization: 'Bearer nobody', 'content-length': '1000000000' }),
+    );
+
+    expect(answer.status).toBe(401);
+  });
+});
+
+describe('a body at the limit', () => {
+  it.each([
+    ['exactly at the limit', 0, 200],
+    ['one byte over it', 1, 413],
+  ])('is read whole %s', async (_situation, overBy, status) => {
+    const world = createWorld();
+    const body = await nextDeliveryOf(world, 2000);
+
+    const answer = await subscriberWithLimit(world, 2000 - overBy)(deliveryRequest(body));
+
+    expect(answer.status).toBe(status);
+    if (status === 200) expect(await answer.json()).toEqual({ acceptedUpTo: 1 });
+  });
+
+  it('is read whole when it arrives in chunks without Content-Length', async () => {
+    const world = createWorld();
+    const bytes = new TextEncoder().encode(await nextDeliveryOf(world, 2000));
+    const inChunks = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (let offset = 0; offset < bytes.byteLength; offset += 300)
+          controller.enqueue(bytes.slice(offset, offset + 300));
+        controller.close();
+      },
+    });
+
+    const answer = await subscriberWithLimit(world, 2000)(deliveryRequest(inChunks));
+
+    expect(answer.status).toBe(200);
+    expect(await answer.json()).toEqual({ acceptedUpTo: 1 });
+  });
+});
+
+describe('behind a real Node server', () => {
+  const servers: Server[] = [];
+
+  afterEach(async () => {
+    await Promise.all(servers.splice(0).map(closeServer));
+  });
+
+  function closeServer(server: Server): Promise<void> {
+    return new Promise((resolve) => {
+      server.closeAllConnections();
+      server.close(() => resolve());
+    });
+  }
+
+  async function serve(handler: RequestHandler): Promise<number> {
+    const server = createServer(toNodeListener(handler));
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    return (server.address() as AddressInfo).port;
+  }
+
+  /** Sends only the head of a request and reads the answer: the body it announces never comes. */
+  function sendHeadOnly(port: number, head: string): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const socket = connect(port, '127.0.0.1', () => socket.write(head, 'latin1'));
+      let received = '';
+      const timer = setTimeout(() => {
+        socket.destroy();
+        reject(new Error('no answer within 2 s: the server waited for the body'));
+      }, 2000);
+      socket.setEncoding('latin1');
+      socket.on('data', function collect(chunk: string) {
+        received += chunk;
+        if (received.includes('\r\n\r\n') && received.includes('}')) {
+          clearTimeout(timer);
+          socket.destroy();
+          resolve(received);
+        }
+      });
+      socket.on('error', function failed(error) {
+        clearTimeout(timer);
+        reject(error);
+      });
+    });
+  }
+
+  it('answers 413 to a Content-Length over the limit without waiting for the body', async () => {
+    const port = await serve(subscriberWithLimit(createWorld()));
+
+    const answer = await sendHeadOnly(
+      port,
+      [
+        'POST /event-exchange/v1/deliveries HTTP/1.1',
+        'Host: school.test',
+        `Authorization: ${AS_PUBLISHER}`,
+        'Content-Type: application/json',
+        'Content-Length: 1000000000',
+        '',
+        '',
+      ].join('\r\n'),
+    );
+
+    expect(answer).toMatch(/^HTTP\/1\.1 413 /);
+    expect(answer).toContain('"code":"body-too-large"');
+  });
+
+  it('answers 413 to a chunked body that passes the limit, and the caller receives it', async () => {
+    const port = await serve(subscriberWithLimit(createWorld()));
+    const { stream } = endlessBody(4096);
+
+    const answer = await fetch(`http://127.0.0.1:${port}/event-exchange/v1/deliveries`, {
+      method: 'POST',
+      headers: { authorization: AS_PUBLISHER, 'content-type': 'application/json' },
+      body: stream,
+      duplex: 'half',
+      signal: AbortSignal.timeout(5000),
+    } as RequestInit);
+
+    expect(answer.status).toBe(413);
+    expect(await answer.json()).toEqual(TOO_LARGE);
+  });
+});
+
+describe('for the publisher that delivers it', () => {
+  it('a 413 is permanent: the queue stops after its retries, reported with the reason, which the command line shows', async () => {
+    const world = createWorld();
+    await world.settle();
+    world.network.register(SUBSCRIBER_URL, subscriberWithLimit(world, 1000));
+    await world.savePeople({ id: 'ana', name: 'a'.repeat(2000) });
+
+    await world.publisher.runners.publisher?.tick();
+    for (const wait of PERMANENT_WAITS_MS) {
+      world.clock.advance(wait);
+      await world.publisher.runners.publisher?.tick();
+    }
+
+    const reason =
+      'refused with 413 body-too-large: the body is larger than the 1000 bytes this application accepts (maxRequestBodyBytes)';
+    expect(world.publisherReporter.reported).toEqual([
+      expect.objectContaining({ kind: 'delivery-stopped', lastError: reason }),
+    ]);
+    const status = await world.publisher.commandLine(['status']);
+    expect(status.output).toContain('STOPPED');
+    expect(status.output).toContain(`last error: ${reason}`);
+    expect(world.copy.byId.has('ana')).toBe(false);
+  });
+});
+
+describe('the limit, as configured', () => {
+  function exchangeWith(maxRequestBodyBytes: number | undefined) {
+    return createEventExchange({
+      application: SUBSCRIBER,
+      basePath: '/event-exchange',
+      callerIdentifier: testCallerIdentifier([PUBLISHER]),
+      credentials: testCredentials(SUBSCRIBER),
+      reporter: new RecordingReporter(),
+      leases: new MemoryLeaseStore(),
+      ...(maxRequestBodyBytes === undefined ? {} : { maxRequestBodyBytes }),
+      subscriber: {
+        baseUrl: SUBSCRIBER_URL,
+        publishers: {},
+        subscriptions: [],
+        store: new MemorySubscriberStore(),
+      },
+    });
+  }
+
+  it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY])(
+    'refuses %s: it is a positive whole number of bytes',
+    (value) => {
+      expect(exchangeWith(value)._unsafeUnwrapErr()).toEqual({
+        kind: 'invalid-configuration',
+        problems: [`maxRequestBodyBytes must be a positive whole number of bytes, not ${value}`],
+      });
+    },
+  );
+
+  it('is 16 MiB when left out', async () => {
+    const exchange = exchangeWith(undefined)._unsafeUnwrap();
+    expect(DEFAULT_MAX_REQUEST_BODY_BYTES).toBe(16 * 1024 * 1024);
+
+    const over = await exchange.handleRequest(
+      deliveryRequest('{}', { 'content-length': String(DEFAULT_MAX_REQUEST_BODY_BYTES + 1) }),
+    );
+    const at = await exchange.handleRequest(
+      deliveryRequest('{}', { 'content-length': String(DEFAULT_MAX_REQUEST_BODY_BYTES) }),
+    );
+
+    expect(over.status).toBe(413);
+    expect(at.status).not.toBe(413);
+  });
+});

@@ -1,4 +1,4 @@
-import { Result, ResultAsync, okAsync } from 'neverthrow';
+import { Result, ResultAsync, errAsync, okAsync } from 'neverthrow';
 import type { CallerIdentifier, CallerRejection, StoreFailure } from '../ports.js';
 import type {
   ActivateRefusal,
@@ -11,10 +11,26 @@ import type {
 import type { ReceiveRefusal, Subscriber } from '../subscriber.js';
 import { PROTOCOL_VERSION, type ErrorBody } from './routes.js';
 
+/**
+ * The largest request body a route reads when the application sets no limit: 16 MiB.
+ *
+ * The largest body a publisher sends is a delivery of 100 events — `MAX_BATCH_SIZE` — each
+ * carrying the whole state of its aggregate in an envelope of about half a kilobyte. 16 MiB
+ * leaves some 160 KiB of JSON per aggregate in a full batch, dozens of times the few kilobytes
+ * an aggregate usually takes. A subscriber of a publisher whose aggregates are larger raises
+ * it: a body over the limit is refused with 413, which stops that publisher's queue.
+ */
+export const DEFAULT_MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024;
+
 export interface RequestHandlerConfig {
   /** The path prefix of the application's base URL, such as `/event-exchange`; empty for none. */
   readonly basePath: string;
   readonly callerIdentifier: CallerIdentifier;
+  /**
+   * The largest body, in bytes, a route reads: a positive integer, which `createEventExchange`
+   * checks. Larger is refused with 413 before it is read whole. {@link DEFAULT_MAX_REQUEST_BODY_BYTES} when left out.
+   */
+  readonly maxRequestBodyBytes?: number;
   // The transaction type does not cross HTTP, so any publisher or subscriber will do.
 
   readonly publisher?: Publisher<any>;
@@ -139,10 +155,80 @@ function receiveRefusal(refusal: ReceiveRefusal): Response {
   }
 }
 
-function readJson(request: Request): ResultAsync<unknown, Response> {
-  return ResultAsync.fromPromise(request.json(), () =>
-    refuse(400, 'invalid-json', 'the body is not JSON'),
+function bodyTooLarge(maxBytes: number): Response {
+  return refuse(
+    413,
+    'body-too-large',
+    `the body is larger than the ${maxBytes} bytes this application accepts (maxRequestBodyBytes)`,
   );
+}
+
+function unreadableBody(): Response {
+  return refuse(400, 'invalid-json', 'the body could not be read');
+}
+
+/** `Content-Length`, when the caller sent one that is a number; a body without it is counted as it arrives. */
+function declaredLength(request: Request): number | undefined {
+  const header = request.headers.get('content-length');
+  if (header === null || !/^\d+$/.test(header.trim())) return undefined;
+  return Number(header.trim());
+}
+
+function readChunk(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+): ResultAsync<Awaited<ReturnType<typeof reader.read>>, Response> {
+  return ResultAsync.fromPromise(reader.read(), unreadableBody);
+}
+
+/** Stops reading and lets the stream go: what the caller sends after this is never held. */
+function stopReading(reader: ReadableStreamDefaultReader<Uint8Array>): ResultAsync<void, never> {
+  return ResultAsync.fromSafePromise(reader.cancel().then(ignore, ignore));
+}
+
+function ignore(): void {}
+
+/**
+ * Reads the body up to `maxBytes`, chunk by chunk, and stops at the first chunk that passes
+ * it — without reading the rest. Nothing is read at all when `Content-Length` already passes it.
+ */
+function readBodyBytes(request: Request, maxBytes: number): ResultAsync<Uint8Array, Response> {
+  const declared = declaredLength(request);
+  if (declared !== undefined && declared > maxBytes) return errAsync(bodyTooLarge(maxBytes));
+  if (request.body === null) return okAsync(new Uint8Array(0));
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let received = 0;
+  function readRest(): ResultAsync<Uint8Array, Response> {
+    return readChunk(reader).andThen((chunk) => {
+      if (chunk.done) return okAsync(joinChunks(chunks, received));
+      received += chunk.value.byteLength;
+      if (received > maxBytes)
+        return stopReading(reader).andThen(() => errAsync(bodyTooLarge(maxBytes)));
+      chunks.push(chunk.value);
+      return readRest();
+    });
+  }
+  return readRest();
+}
+
+function joinChunks(chunks: readonly Uint8Array[], length: number): Uint8Array {
+  const joined = new Uint8Array(length);
+  let offset = 0;
+  for (const chunk of chunks) {
+    joined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return joined;
+}
+
+/** As `Request.json()` reads it: UTF-8, a byte order mark ignored. */
+const parseJson = Result.fromThrowable(
+  (bytes: Uint8Array): unknown => JSON.parse(new TextDecoder().decode(bytes)),
+  () => refuse(400, 'invalid-json', 'the body is not JSON'),
+);
+
+function readJson(request: Request, maxBytes: number): ResultAsync<unknown, Response> {
+  return readBodyBytes(request, maxBytes).andThen(parseJson);
 }
 
 function settle(result: ResultAsync<Response, Response>): Promise<Response> {
@@ -198,6 +284,7 @@ function readStringArray(value: unknown): readonly string[] | undefined {
 export function createRequestHandler(config: RequestHandlerConfig): RequestHandler {
   const basePath = config.basePath.replace(/\/+$/, '');
   const { publisher, subscriber } = config;
+  const maxBodyBytes = config.maxRequestBodyBytes ?? DEFAULT_MAX_REQUEST_BODY_BYTES;
 
   function handlePublisherRoute(
     own: Publisher<any>,
@@ -207,7 +294,7 @@ export function createRequestHandler(config: RequestHandlerConfig): RequestHandl
   ): ResultAsync<Response, Response> {
     switch (route.kind) {
       case 'subscribe':
-        return readJson(request).andThen((body) => {
+        return readJson(request, maxBodyBytes).andThen((body) => {
           const { types, deliveryUrl } = (body ?? {}) as Record<string, unknown>;
           const typeList = readStringArray(types);
           if (typeList === undefined || typeof deliveryUrl !== 'string')
@@ -281,7 +368,7 @@ export function createRequestHandler(config: RequestHandlerConfig): RequestHandl
       case 'deliver':
         if (subscriber === undefined)
           return okAsync(refuse(404, 'unknown-route', 'this application subscribes to nothing'));
-        return readJson(request).andThen((body) =>
+        return readJson(request, maxBodyBytes).andThen((body) =>
           subscriber
             .receive(caller, body)
             .map((outcome) =>

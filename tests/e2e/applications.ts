@@ -273,6 +273,8 @@ export async function startCopy(
     readonly types?: readonly ('person.changed.v1' | 'person.changed.v2' | 'person.deleted.v1')[];
     /** Left out, the subscription takes the initial copy. */
     readonly initialCopy?: boolean;
+    /** The largest body its routes read; the library's default when left out. */
+    readonly maxRequestBodyBytes?: number;
   } = {},
 ): Promise<CopyApplication> {
   const db = await createTestDatabase();
@@ -358,6 +360,9 @@ export async function startCopy(
     leases: createPostgresLeaseStore(db.database.pool),
     clock: common.clock,
     httpTimeoutMs: 2000,
+    ...(options.maxRequestBodyBytes === undefined
+      ? {}
+      : { maxRequestBodyBytes: options.maxRequestBodyBytes }),
     subscriber: {
       baseUrl: http.baseUrl,
       publishers: { [PEOPLE]: common.publisherUrl },
