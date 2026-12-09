@@ -379,6 +379,34 @@ const whereReported: { readonly [Kind in ReportedFailure['kind']]: readonly Row[
       },
     },
   ],
+  'invalid-dump-item': [
+    {
+      site: 'the publisher, serving a page of its dump',
+      async arrange(errorTracking) {
+        const world = createWorld({ errorTracking });
+        world.people.corrupt({ person: { id: 'ana', name: 42 }, version: 1 });
+        return world;
+      },
+      async provoke(world) {
+        await subscriberPass(world);
+      },
+      reporter: (world) => world.publisherReporter,
+      async then(world) {
+        // The subscriber is still told why, not a 500, and copies once the item is fixed.
+        expect(world.subscriber.subscriber?.subscribingStates().get(PUBLISHER)).toMatchObject({
+          kind: 'pending',
+          lastError: expect.stringContaining('invalid-dump-item'),
+        });
+        await world.savePeople({ id: 'ana', name: 'Ana' });
+        world.clock.advance(HOUR);
+        await world.settle();
+        expect(world.copy.byId.get('ana')).toEqual({
+          person: { id: 'ana', name: 'Ana' },
+          version: 2,
+        });
+      },
+    },
+  ],
   // Reported by `nodeListener`, whose cells, a reporter that throws or rejects included, are
   // in http/node.test.ts.
   'request-failed': [],
