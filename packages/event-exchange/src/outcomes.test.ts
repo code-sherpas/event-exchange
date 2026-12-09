@@ -556,6 +556,38 @@ describe('what the review found', () => {
     },
   );
 
+  it('forgets a refused credential once until a call succeeds, so a misconfiguration cannot spend the token quota', async () => {
+    const forgotten: string[] = [];
+    const answers = [401, 401, 401, 200, 401];
+    const client = createHttpSubscriberClient({
+      credentials: {
+        authorizationFor: () => okAsync('Bearer token'),
+        forget: (application) => {
+          forgotten.push(application);
+          return okAsync(undefined);
+        },
+      },
+      fetch: async () => {
+        const status = answers.shift() ?? 200;
+        return status === 200
+          ? new Response(JSON.stringify({ acceptedUpTo: 0 }), { status })
+          : new Response(JSON.stringify({ error: { code: 'invalid-token', message: 'no' } }), {
+              status,
+            });
+      },
+    });
+    const deliver = () =>
+      client.deliver(
+        { subscriber: SUBSCRIBER, deliveryUrl: `${SUBSCRIBER_URL}/v1/deliveries` },
+        { subscriptionId: '6f1c2b9a-8e4d-4f30-92ab-45cd00000000', events: [] },
+      );
+    for (let attempt = 0; attempt < 3; attempt++) await deliver();
+    expect(forgotten).toEqual([SUBSCRIBER]);
+    await deliver();
+    await deliver();
+    expect(forgotten).toEqual([SUBSCRIBER, SUBSCRIBER]);
+  });
+
   it('refuses a batch size a subscriber would refuse', () => {
     const created = createEventExchange<MemoryTransaction>({
       application: PUBLISHER,
