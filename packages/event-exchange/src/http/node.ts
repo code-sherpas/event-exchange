@@ -27,6 +27,19 @@ type InternalFailure = {
   readonly cause: unknown;
 };
 
+/**
+ * Why the `Request` could not be built, without what was thrown: `Headers` quotes the name or
+ * the value it refuses in its message, and a header can carry a credential or personal data.
+ * The error's name is kept, which says which check refused it.
+ */
+function withholdHeaders(cause: unknown): InternalFailure {
+  const name = cause instanceof Error ? cause.name : typeof cause;
+  const withheld = new Error(
+    `the Request could not be built from what Node accepted (${name}); its message is withheld because it can quote a header`,
+  );
+  return { kind: 'request-not-built', cause: withheld };
+}
+
 /** The methods a `Request` cannot carry: the Fetch standard forbids them. */
 const FORBIDDEN_METHODS: ReadonlySet<string> = new Set(['CONNECT', 'TRACE', 'TRACK']);
 
@@ -68,22 +81,19 @@ const parseTarget = Result.fromThrowable(
   (): MalformedRequest => ({ kind: 'invalid-target' }),
 );
 
-const buildRequest = Result.fromThrowable(
-  (url: URL, request: NodeRequest, method: string) => {
-    const headers = new Headers();
-    for (const [name, value] of Object.entries(request.headers)) {
-      if (Array.isArray(value)) for (const item of value) headers.append(name, item);
-      else if (value !== undefined) headers.set(name, value);
-    }
-    const hasBody = method !== 'GET' && method !== 'HEAD';
-    return new Request(url, {
-      method,
-      headers,
-      ...(hasBody ? { body: Readable.toWeb(request) as ReadableStream, duplex: 'half' } : {}),
-    } as RequestInit);
-  },
-  (cause): InternalFailure => ({ kind: 'request-not-built', cause }),
-);
+const buildRequest = Result.fromThrowable((url: URL, request: NodeRequest, method: string) => {
+  const headers = new Headers();
+  for (const [name, value] of Object.entries(request.headers)) {
+    if (Array.isArray(value)) for (const item of value) headers.append(name, item);
+    else if (value !== undefined) headers.set(name, value);
+  }
+  const hasBody = method !== 'GET' && method !== 'HEAD';
+  return new Request(url, {
+    method,
+    headers,
+    ...(hasBody ? { body: Readable.toWeb(request) as ReadableStream, duplex: 'half' } : {}),
+  } as RequestInit);
+}, withholdHeaders);
 
 /** The URL the request names, or why it names none. */
 function urlOf(request: NodeRequest, method: string): Result<URL, MalformedRequest> {
@@ -165,31 +175,41 @@ function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
   );
 }
 
+/** The reporter threw, or the promise it returned rejected. */
+type ReporterFailure = { readonly kind: 'reporter-failed'; readonly cause: unknown };
+
+function reporterFailed(cause: unknown): ReporterFailure {
+  return { kind: 'reporter-failed', cause };
+}
+
 const callReporter = Result.fromThrowable(
   (reporter: FailureReporter, failure: ReportedFailure): unknown =>
     // `report` is declared to return nothing, but an `async` one returns a promise.
     (reporter.report as (failure: ReportedFailure) => unknown)(failure),
-  (cause) => cause,
+  reporterFailed,
 );
 
-/**
- * Hands the failure to the reporter. A reporter that throws, or returns a promise that
- * rejects, does not bring the process down: what it failed on goes to standard error.
- */
-function reportSafely(reporter: FailureReporter, failure: ReportedFailure): void {
+function handOver(reporter: FailureReporter, failure: ReportedFailure): void {
   const called = callReporter(reporter, failure);
   if (called.isErr()) {
-    reportToStandardError(failure, called.error);
+    reportToStandardError(failure, called.error.cause);
     return;
   }
   if (!isPromiseLike(called.value)) return;
-  void ResultAsync.fromPromise(called.value, (cause) => cause).orElse(
-    function reporterRejected(cause) {
-      reportToStandardError(failure, cause);
+  void ResultAsync.fromPromise(Promise.resolve(called.value), reporterFailed).orElse(
+    function reporterRejected(rejected) {
+      reportToStandardError(failure, rejected.cause);
       return ok(undefined);
     },
   );
 }
+
+/**
+ * Hands the failure to the reporter. A reporter that throws, or returns a promise that
+ * rejects, does not bring the process down: what it failed on goes to standard error. Not
+ * even standard error failing escapes it.
+ */
+const reportSafely = Result.fromThrowable(handOver, reporterFailed);
 
 /** What is reported: where the request was going and why it failed, never its body. */
 function requestFailed(
@@ -247,7 +267,8 @@ export function toNodeListener(
         function answerAndReport(failure) {
           const headersSent = response.headersSent;
           writeFailure(response);
-          reportSafely(reporter, requestFailed(method, target, failure, headersSent));
+          // Whatever happens while reporting, it has already been answered and is dropped.
+          void reportSafely(reporter, requestFailed(method, target, failure, headersSent));
         },
       );
   };

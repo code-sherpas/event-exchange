@@ -514,8 +514,8 @@ With Express, `app.use('/event-exchange', exchange.nodeListener)`, before any bo
 as `express.json()`: the listener reads the request's body itself, and behind a parser that
 has already read it every request with a body fails with a 500.
 
-A 500 from `nodeListener` — the handler throwing or rejecting, or a request Node accepted that
-cannot become a `Request` — says only `internal-error` to the caller, and is reported to your
+When `nodeListener` cannot answer — the handler throwing or rejecting, or a request Node
+accepted that cannot become a `Request` — its 500 says only `internal-error` to the caller, and is reported to your
 `reporter` as `request-failed`. `toNodeListener(handler, reporter)`, used on its own, takes the
 reporter as its second argument; without one, it writes the failure to standard error.
 
@@ -680,8 +680,9 @@ The library reports to your `FailureReporter` what needs a person: a queue that 
 application where it stopped), a subscriber taken off the allow list (delivery to it stops until
 it is back on the list and someone resumes it), a queue failing for an hour, a subscription in
 initial copy for 24 hours, a subscription refused at start, credentials refused, a runner
-whose database has been down for an hour, and a request `nodeListener` answered with a 500
-(`request-failed`, with the method, the path and what was thrown, never the body). A retry that
+whose database has been down for an hour, and a request `nodeListener` could not answer
+because of a defect — the handler throwing or rejecting, or a `Request` it could not build —
+(`request-failed`, a 500, with the method, the path and what was thrown, never the body). A retry that
 recovers is never reported, nor a request refused for the caller's own mistake.
 
 An application taken off the list for good must also be unsubscribed (`unsubscribe <id>`):

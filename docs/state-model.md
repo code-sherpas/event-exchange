@@ -136,10 +136,11 @@ processing an event and deleting it from the inbox commit together; nothing is e
   answered" — what was thrown is never sent to the caller — or, when the headers had already
   gone, the connection is closed; and it is reported once, as `request-failed`, with the
   method, the path without its query, why it failed, whether the headers had gone, and what
-  was thrown — never the body nor the headers. `createEventExchange` hands its `reporter` to
-  `nodeListener`; `toNodeListener` called on its own, without one, writes it to standard error,
-  and so does a reporter that throws or rejects. Either way the process keeps serving; the
-  cells are in `http/node.test.ts`.
+  was thrown — never the body nor the headers: when the `Request` was not built, the message
+  of what was thrown is withheld, because `Headers` quotes there the header it refused.
+  `createEventExchange` hands its `reporter` to `nodeListener`; `toNodeListener` called on its
+  own, without one, writes it to standard error, and so does a reporter that throws or
+  rejects. Either way the process keeps serving; the cells are in `http/node.test.ts`.
 - **Subscribe**: created (201); already existed (200); refused for an invalid request — no
   types, a delivery URL that is not HTTPS (400) — not authorized (403), unknown type (400) or
   different types (409); the publisher not answering (transient, retried).
