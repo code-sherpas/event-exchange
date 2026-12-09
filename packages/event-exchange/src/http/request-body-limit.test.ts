@@ -19,7 +19,7 @@ import {
   type World,
 } from '../__tests__/world.js';
 import { createHttpSubscriberClient } from './client.js';
-import { toNodeListener } from './node.js';
+import { createNodeListener, toNodeListener } from './node.js';
 import {
   DEFAULT_MAX_REQUEST_BODY_BYTES,
   createBoundedRequestHandler,
@@ -85,6 +85,37 @@ function endlessBody(chunkBytes: number) {
     { highWaterMark: 0 },
   );
   return { stream, observed };
+}
+
+/**
+ * A body of `totalBytes` spaces, made chunk by chunk as it is read — never held whole — for
+ * requests that cross a real connection. Endless bodies are only for handlers called directly.
+ */
+function streamedBody(totalBytes: number, chunkBytes = 64 * 1024): ReadableStream<Uint8Array> {
+  let left = totalBytes;
+  return new ReadableStream<Uint8Array>(
+    {
+      pull(controller) {
+        if (left <= 0) return controller.close();
+        const size = Math.min(chunkBytes, left);
+        left -= size;
+        controller.enqueue(new Uint8Array(size).fill(0x20));
+      },
+    },
+    { highWaterMark: 0 },
+  );
+}
+
+/**
+ * Fails the test when the process grew by more than `megabytes` while `run` ran: a body that is
+ * dropped as it arrives holds nothing, so growth means something kept what it read.
+ */
+async function withinMemory<T>(megabytes: number, run: () => Promise<T>): Promise<T> {
+  const before = process.memoryUsage().rss;
+  const result = await run();
+  const grownMegabytes = (process.memoryUsage().rss - before) / (1024 * 1024);
+  expect(grownMegabytes).toBeLessThan(megabytes);
+  return result;
 }
 
 function deliveryRequest(
@@ -336,7 +367,9 @@ describe('behind a real Node server', () => {
 
   it('answers 413 to a chunked body that passes the limit, and the caller receives it', async () => {
     const port = await serve(subscriberWithLimit(createWorld()));
-    const { stream } = endlessBody(4096);
+    // Bounded: a client whose connection breaks keeps reading the body it was sending, so an
+    // endless one here grows the test process without end (ALEXANDRIA-921).
+    const stream = streamedBody(100 * LIMIT);
 
     const answer = await fetch(`http://127.0.0.1:${port}/event-exchange/v1/deliveries`, {
       method: 'POST',
@@ -441,10 +474,47 @@ describe('behind a real Node server', () => {
       await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
       const port = (server.address() as AddressInfo).port;
 
-      const tally = await deliverInARow(port, sending, bodyBytes, 10);
+      const tally = await withinMemory(256, () => deliverInARow(port, sending, bodyBytes, 10));
 
       expect(tally).toEqual({ 'refused 413 body-too-large': 10 });
       expect(await connectionsAfterClosing(server, 1000)).toBe(0);
+      const next = await fetch(`http://127.0.0.1:${port}/event-exchange/nowhere`);
+      expect(next.status).toBe(404);
+    },
+    30_000,
+  );
+
+  // Past what the listener lets arrive, it does not read the rest: the answer goes at once and
+  // the connection is closed behind it, so the caller may see the connection broken instead.
+  const MOST_LET_ARRIVE = 1024 * 1024;
+  it.each(['with Content-Length', 'without Content-Length'] as const)(
+    'closes the connection without reading a body %s larger than it lets arrive, and keeps serving',
+    async (sending) => {
+      const world = createWorld();
+      const server = createServer(
+        createNodeListener(
+          subscriberWithLimit(world, LARGE_LIMIT),
+          new RecordingReporter(),
+          MOST_LET_ARRIVE,
+        ),
+      );
+      servers.push(server);
+      let bytesRead = 0;
+      server.on('connection', function countWhatArrives(socket) {
+        socket.on('close', () => (bytesRead += socket.bytesRead));
+      });
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const port = (server.address() as AddressInfo).port;
+
+      const tally = await withinMemory(256, () =>
+        deliverInARow(port, sending, 16 * MOST_LET_ARRIVE, 3),
+      );
+
+      // What arrives is what the listener let arrive and what was on its way, never the bodies.
+      expect(await connectionsAfterClosing(server, 1000)).toBe(0);
+      expect(bytesRead).toBeLessThan(3 * (MOST_LET_ARRIVE + 4 * 1024 * 1024));
+      for (const seen of Object.keys(tally))
+        expect(['refused 413 body-too-large', 'unreachable']).toContain(seen);
       const next = await fetch(`http://127.0.0.1:${port}/event-exchange/nowhere`);
       expect(next.status).toBe(404);
     },
