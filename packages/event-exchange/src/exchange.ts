@@ -75,6 +75,8 @@ export interface EventExchangeConfig<Transaction> {
    * The largest request body, in bytes, this application's routes read; larger is refused
    * with 413. 16 MiB when left out (`DEFAULT_MAX_REQUEST_BODY_BYTES`). A subscriber of a
    * publisher whose aggregates are large raises it, or that publisher's queue stops.
+   * `nodeListener` lets up to four times it arrive, and never less than 64 MiB, dropping what a
+   * route did not read before answering, so the caller receives the 413.
    */
   readonly maxRequestBodyBytes?: number;
   readonly fetch?: typeof fetch;
