@@ -82,6 +82,8 @@ processing an event and deleting it from the inbox commit together; nothing is e
 - **A call to a route**: the caller is identified; or refused, 401, for a missing header, a
   malformed token, an invalid one (signature, issuer), an expired one, one for another audience,
   a person's token, or an application nobody listed; or 503 when the keys cannot be fetched.
+  On every route, a body that is not JSON is refused (400) and a database that does not answer
+  is 503, which the caller retries.
 - **Subscribe**: created (201); already existed (200); refused for an invalid request — no
   types, a delivery URL that is not HTTPS (400) — not authorized (403), unknown type (400) or
   different types (409); the publisher not answering (transient, retried).
@@ -89,7 +91,8 @@ processing an event and deleting it from the inbox commit together; nothing is e
 - **Initial copy, a page**: served; refused as not found (404), not yours (403), no longer
   authorized (403), not in initial copy (409), a type outside the subscription (400), an invalid
   request — no type, a limit outside 1 to 500 (400); the publisher's read failing (503); an item
-  that does not satisfy its schema (500).
+  that is not valid — no subject, no positive version, or data that does not satisfy its schema
+  (500).
 - **Activate**: active; no change when already active; refused when stopped (409), not found
   (404), not yours (403) or no longer authorized (403).
 - **Deliver**: accepted up to N; refused (permanent); no answer or server error (transient);

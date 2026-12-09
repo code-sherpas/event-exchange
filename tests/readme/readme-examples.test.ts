@@ -123,6 +123,25 @@ describe('the README', () => {
     ).toEqual([]);
   });
 
+  it('writes every TypeScript block as ```ts, which is what this test compiles', () => {
+    const markdown = readFileSync(join(root, 'README.md'), 'utf8');
+    const otherFences = [...markdown.matchAll(/^```(typescript|tsx?|mts|cts|js|jsx|mjs)\b.*$/gm)]
+      .filter((fence) => fence[0] !== '```ts')
+      .map((fence) => fence[0]);
+    expect(otherFences).toEqual([]);
+  });
+
+  it('gives each file one block, so none is silently left out', () => {
+    const places = blocks.map((block) => `${block.application ?? '*'}:${block.path}`);
+    const repeated = places.filter((place, index) => places.indexOf(place) !== index);
+    // A block for every application clashes with one for a single application too.
+    const shared = blocks.filter((block) => block.application === undefined).map((b) => b.path);
+    const clashing = blocks.filter(
+      (block) => block.application !== undefined && shared.includes(block.path),
+    );
+    expect([...repeated, ...clashing.map((block) => block.path)]).toEqual([]);
+  });
+
   it('shows a publisher and a subscriber', () => {
     expect(new Set(blocks.flatMap((block) => block.application ?? []))).toEqual(
       new Set(['identity-web-service', 'alexandria-web-application']),
