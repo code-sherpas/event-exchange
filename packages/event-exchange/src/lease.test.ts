@@ -65,7 +65,8 @@ describe('a pass that loses the lease', () => {
     await world.savePeople(
       ...Array.from({ length: 250 }, (_, index) => ({ id: `p${index}`, name: `P${index}` })),
     );
-    (await world.subscriber.subscriber!.ensureSubscribed(leaseLostAfter(1)))._unsafeUnwrap();
+    // Held to store the subscription and to read the first page; lost before the second.
+    (await world.subscriber.subscriber!.ensureSubscribed(leaseLostAfter(2)))._unsafeUnwrap();
     expect(world.copy.byId.size).toBe(100);
     expect(world.subscriber.subscriber!.subscribingStates().get(PUBLISHER)).toMatchObject({
       kind: 'pending',

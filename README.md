@@ -42,9 +42,10 @@ runner ── POST {subscriber}/v1/deliveries  ─────────▶   
   a copy is unsubscribing and subscribing again. A subscription that only **reacts** — that
   keeps no copy — declares `initialCopy: false`: it activates without reading the current
   state, and receives what happens from the moment it was registered.
-- **The version rule**: a handler stores what arrives only when its `subjectVersion` is greater
-  than the one it holds. That is what makes the initial copy, repeats and late arrivals all end
-  on the latest state.
+- **The version rule**, for a subscription that keeps a copy: a handler stores what arrives only
+  when its `subjectVersion` is greater than the one it holds. That is what makes the initial
+  copy, repeats and late arrivals all end on the latest state. A handler that reacts tolerates a
+  repeat in its effect instead, as «Reacting, without a copy» says.
 - **Failures** are transient — retried without end, waiting 1 s doubling up to an hour — or
   permanent — retried five times in about thirty minutes, then that queue **stops** until
   someone resumes it. No event is ever skipped.
@@ -405,14 +406,16 @@ it is `true`:
   recorded from the moment the publisher registered it, also those recorded before it was
   activated;
 - it decides how a subscription **starts**. A subscription already active stays as it is when a
-  later deploy changes `initialCopy`: to take a copy for it, unsubscribe it and let it subscribe
-  again. A restart that finds it still in initial copy follows what is declared then;
+  later deploy changes `initialCopy`: to take a copy for it, unsubscribe it, and it subscribes
+  again at its next start. A restart that finds it still in initial copy follows what is declared then;
 - when the publisher has a subscription the subscriber has lost — its database was reset — one
   that keeps a copy unsubscribes and subscribes again to rebuild it, and one that only reacts
   takes that subscription back as its own, so what the publisher still had pending for it is
-  delivered and nothing is skipped.
+  delivered and nothing from there on is skipped; what the lost database had received and not yet
+  processed is gone with it.
 
-A reaction tolerates a repeat in its effect, not by a version: before acting, its entry point
+Its handler is still a thin adapter, as above, but the version rule is for a copy: a reaction
+tolerates a repeat in its effect, not by a version: before acting, its entry point
 checks whether that fact already produced it — by the event's `origin.source` and `origin.id`,
 recorded in the same transaction as the effect, or by a key of its own domain. It also decides
 what it does with a fact that arrives late, comparing `origin.time` with its clock. A
