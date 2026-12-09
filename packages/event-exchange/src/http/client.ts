@@ -47,10 +47,6 @@ function errorOf(body: unknown): { readonly code: string; readonly message: stri
 }
 
 /**
- * Both ways a call fails come out as one `CallFailure`: the other side answered with a
- * refusal, or it did not answer.
- */
-/**
  * The applications whose credential this client forgot since its last answered call. A
  * refused credential is forgotten once: if the new one is refused too, the problem is the
  * configuration, and asking the provider for another on every retry would only spend its
@@ -58,6 +54,10 @@ function errorOf(body: unknown): { readonly code: string; readonly message: stri
  */
 type ForgottenSinceLastSuccess = Set<string>;
 
+/**
+ * Both ways a call fails come out as one `CallFailure`: the other side answered with a
+ * refusal, or it did not answer.
+ */
 function call(
   config: HttpClientConfig,
   forgotten: ForgottenSinceLastSuccess,
