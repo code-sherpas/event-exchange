@@ -1,8 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { errAsync } from 'neverthrow';
 import { toEnvelope, type LoggedEvent } from './events.js';
 import { describeError, summarizeError } from './foreign-errors.js';
-import type { StoreFailure } from './ports.js';
+import type { FailureOrigin, ReportedFailure, StoreFailure } from './ports.js';
+import { report } from './reporting.js';
 import { createRunner } from './runner.js';
 import { LONG_FAILURE_MS, PERMANENT_WAITS_MS } from './subscriptions.js';
 import { ManualClock, MemoryLeaseStore, RecordingReporter } from './testing/index.js';
@@ -54,10 +55,23 @@ describe('what is kept of an error the library did not make', () => {
       new WithAValueForCode(EMAIL),
       { className: 'WithAValueForCode' },
     ],
+    // A number can be an id: it is not taken for a code.
     [
       'an error whose code is a number',
       new WithANumberForCode(),
-      { className: 'WithANumberForCode', code: '404' },
+      { className: 'WithANumberForCode' },
+    ],
+    [
+      'an error that throws when it is read',
+      new Proxy(
+        {},
+        {
+          getPrototypeOf() {
+            throw new Error(EMAIL);
+          },
+        },
+      ),
+      { className: 'unreadable' },
     ],
     ['a string', EMAIL, { className: 'string' }],
     ['nothing', undefined, { className: 'undefined' }],
@@ -291,5 +305,60 @@ describe('a failure the handler declares', () => {
     expect(local(world).processing).toMatchObject({
       health: { lastError: 'the copy of this person cannot be stored' },
     });
+  });
+});
+
+describe('subscribing, when the store fails with an error that quotes a value', () => {
+  it('keeps the operation, the class and the code as the last error, and reports an hour of it without it, the error apart', async () => {
+    const world = createWorld({ initialCopy: false });
+    const cause = new DatabaseError();
+    world.subscriberStore.outage.start(cause);
+    await world.pass();
+
+    const lastError = 'the store failed to find a subscription: DatabaseError, code 23505';
+    expect(own(world).subscribingStates().get(PUBLISHER)).toMatchObject({
+      kind: 'pending',
+      lastError,
+    });
+
+    world.clock.advance(LONG_FAILURE_MS);
+    await world.subscriber.subscriber?.ensureSubscribed();
+    expect(world.subscriberReporter.reported).toEqual([
+      expect.objectContaining({ kind: 'subscribing-failing-for-an-hour', lastError }),
+    ]);
+    expect(JSON.stringify(world.subscriberReporter.reported)).not.toContain(EMAIL);
+    expect(world.subscriberReporter.origins).toEqual([{ error: cause }]);
+  });
+});
+
+describe('a reporter that fails with an error quoting the origin it was handed', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('sends to standard error the failure and the class of what it threw, never its text nor the origin', async () => {
+    const standardError = vi.spyOn(console, 'error').mockImplementation(function swallow() {
+      return undefined;
+    });
+    const failure: ReportedFailure = {
+      kind: 'runner-failing-for-an-hour',
+      role: 'subscriber',
+      failingSince: new Date('2026-12-08T10:00:00.000Z'),
+      lastError: 'the store failed to list subscriptions: DatabaseError, code 23505',
+    };
+    function echoingTheOrigin(_failure: ReportedFailure, origin?: FailureOrigin): void {
+      throw new Error(`could not send ${String((origin?.error as Error).message)}`);
+    }
+
+    report({ report: echoingTheOrigin }, failure, { error: new DatabaseError() });
+
+    await vi.waitFor(function reachesStandardError() {
+      expect(standardError).toHaveBeenCalledWith(
+        'event-exchange: the failure reporter failed on',
+        failure,
+        'Error',
+      );
+    });
+    expect(JSON.stringify(standardError.mock.calls)).not.toContain(EMAIL);
   });
 });

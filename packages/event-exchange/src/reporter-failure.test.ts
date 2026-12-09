@@ -11,8 +11,6 @@ import {
   PERSON_DELETED,
   PUBLISHER,
   PUBLISHER_URL,
-  REPORTER_REJECTED,
-  REPORTER_THREW,
   SUBSCRIBER,
   SUBSCRIBER_URL,
   ThrowingReporter,
@@ -486,7 +484,8 @@ describe('a reporter that fails', () => {
         expect(standardError).toHaveBeenCalledWith(
           'event-exchange: the failure reporter failed on',
           expect.objectContaining({ kind }),
-          errorTracking === 'throws' ? REPORTER_THREW : REPORTER_REJECTED,
+          // What it threw, by its class: its text can quote what it was handed.
+          'Error',
         );
       });
       await row.then(world);
@@ -557,7 +556,7 @@ describe('report', () => {
       expect(standardError).toHaveBeenCalledWith(
         'event-exchange: the failure reporter failed on',
         failure,
-        undefined,
+        'undefined',
       );
     });
   });

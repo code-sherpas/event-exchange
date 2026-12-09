@@ -537,7 +537,8 @@ has already read it every request with a body fails with a 500.
 When `nodeListener` cannot answer — the handler throwing or rejecting, or a request Node
 accepted that cannot become a `Request` — its 500 says only `internal-error` to the caller, and is reported to your
 `reporter` as `request-failed`. `toNodeListener(handler, reporter)`, used on its own, takes the
-reporter as its second argument; without one, it writes the failure to standard error.
+reporter as its second argument; without one, it writes the failure to standard error, with the
+class of what was thrown and not the error itself.
 
 Start the runners once the application is up — in Next.js, from `register` in
 `instrumentation.ts`:
@@ -720,8 +721,10 @@ value — Postgres writes `invalid input syntax for type uuid: "ana@example.com"
 `Key (email)=(…)` into a uniqueness violation's detail. They name what failed instead: the
 operation, the class of the error and its code, as in
 `the store failed to run a transaction: DatabaseError, code 23505` or
-`the handler of user.changed.v1 failed unexpectedly: DatabaseError, code 22P02`. So a
-`ReportedFailure` can go to error tracking as it is. The error itself, when the library has it
+`the handler of user.changed.v1 failed unexpectedly: DatabaseError, code 22P02`. The text a
+report still carries is written for it: the `reason` your handler declares (below), and the
+`message` of `credentials-rejected` and `subscription-refused`, about your own credentials and
+subscription. The error itself, when the library has it
 at hand, comes to your reporter apart, as the second argument of `report(failure, origin)`:
 `origin.error` is what the store or your handler threw, as it was, message and detail included,
 for your own diagnosis — keep it only where you may keep personal data, or ignore it. The
@@ -744,7 +747,8 @@ opens no alert: there is no condition that could clear, so an alert could never 
 
 Your reporter cannot stop the library: if it throws, or is `async` and rejects, deliveries and
 processing go on as if it had reported, and the failure it could not report is written to
-standard error with what it threw.
+standard error with the class of what it threw — not its text, which can quote what it was
+handed.
 
 An application taken off the list for good must also be unsubscribed (`unsubscribe <id>`):
 until then, the log keeps every event its subscription has not accepted.

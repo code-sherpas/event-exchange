@@ -1,3 +1,5 @@
+import { Result } from 'neverthrow';
+
 /*
  * An error the library did not make — one the storage returned, one an application's handler
  * threw, anything the application's own code threw into it — is kept and reported by its class
@@ -16,14 +18,17 @@ export interface ErrorSummary {
    */
   readonly className: string;
   /**
-   * Its `code`, when it has one that reads as a code: Postgres's SQLSTATE (`23505`), Prisma's
-   * (`P2002`), Node's (`ECONNREFUSED`). Anything else in that field is left out, because it
-   * could be a value.
+   * Its `code`, when it is a string that reads as a code: Postgres's SQLSTATE (`23505`),
+   * Prisma's (`P2002`), Node's (`ECONNREFUSED`). Anything else in that field — a number
+   * included — is left out, because it could be a value.
    */
   readonly code?: string;
 }
 
-/** A code is short, and made of letters, digits and `_ . : -`: nothing a value would need. */
+/**
+ * A code is a string, short, and made of letters, digits and `_ . : -`: nothing a value would
+ * need. A number is not taken for one, because an id is a number too.
+ */
 const CODE = /^[A-Za-z0-9_.:-]{1,64}$/;
 
 /** A class name, as code writes one. */
@@ -41,16 +46,27 @@ function classNameOf(error: unknown): string {
 function codeOf(error: unknown): string | undefined {
   if (typeof error !== 'object' || error === null) return undefined;
   const code: unknown = (error as { code?: unknown }).code;
-  const text = typeof code === 'number' && Number.isSafeInteger(code) ? String(code) : code;
-  return typeof text === 'string' && CODE.test(text) ? text : undefined;
+  return typeof code === 'string' && CODE.test(code) ? code : undefined;
 }
 
-/** The class and the code of an error the library did not make, without anything it says. */
-export function summarizeError(error: unknown): ErrorSummary {
+function readSummary(error: unknown): ErrorSummary {
   const code = codeOf(error);
   return code === undefined
     ? { className: classNameOf(error) }
     : { className: classNameOf(error), code };
+}
+
+/** What is kept of an error that throws when it is read: a getter, a revoked proxy. */
+const UNREADABLE: ErrorSummary = { className: 'unreadable' };
+
+const readSafely = Result.fromThrowable(readSummary, () => UNREADABLE);
+
+/**
+ * The class and the code of an error the library did not make, without anything it says. It
+ * never throws: an error that throws when it is read is `unreadable`.
+ */
+export function summarizeError(error: unknown): ErrorSummary {
+  return readSafely(error).unwrapOr(UNREADABLE);
 }
 
 /** `DatabaseError, code 23505`, or `TypeError` when it has no code. */
