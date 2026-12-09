@@ -47,9 +47,10 @@ export interface EventExchangeConfig<Transaction> {
      * How long, in milliseconds, an event is kept once every subscription of its type has
      * accepted it, counted from when it was recorded. 30 days when left out
      * (`DEFAULT_RETENTION_MS`). It is how long the content of an event a subscriber discarded can
-     * still be recovered from the log, and how long the personal data events carry lives there.
-     * Anything but a positive whole number makes `createEventExchange` fail with
-     * `invalid-configuration`.
+     * still be recovered from the log, and how long the personal data events carry lives there:
+     * raising it keeps that data longer. The daily job can add up to a day. Anything but a
+     * positive whole number up to `MAX_RETENTION_MS` (3,650 days, so the cutoff is always a valid
+     * date) makes `createEventExchange` fail with `invalid-configuration`.
      */
     readonly retentionMs?: number;
     readonly store: PublisherStore<Transaction>;

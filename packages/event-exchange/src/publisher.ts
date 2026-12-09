@@ -70,7 +70,7 @@ export interface PublisherConfig<Transaction> {
   /**
    * How long, in milliseconds, an event is kept once every subscription of its type has
    * accepted it, counted from when it was recorded: a positive whole number,
-   * {@link DEFAULT_RETENTION_MS} (30 days) when left out. It is how long the content of an event
+   * {@link DEFAULT_RETENTION_MS} (30 days) when left out, at most {@link MAX_RETENTION_MS}. It is how long the content of an event
    * a subscriber discarded can still be recovered from this log, and how long the personal data
    * events carry lives here.
    */
@@ -201,6 +201,11 @@ export interface Publisher<Transaction> {
 const DEFAULT_BATCH_SIZE = MAX_BATCH_SIZE;
 /** How long an event every subscription has accepted is kept, when `retentionMs` is left out: 30 days. */
 export const DEFAULT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+/**
+ * The longest `retentionMs` accepted: 3,650 days, about ten years. Not a business limit: it keeps
+ * the cutoff, now minus the retention, a valid date, which a safe integer near its maximum would not.
+ */
+export const MAX_RETENTION_MS = 3650 * 24 * 60 * 60 * 1000;
 const MAX_DUMP_PAGE = 500;
 /** Batches delivered to one subscription in one pass, so one busy subscriber cannot hold the runner. */
 const MAX_BATCHES_PER_PASS = 20;
@@ -234,9 +239,12 @@ function validateConfiguration<T>(config: PublisherConfig<T>): Result<void, Conf
       `the batch size must be between 1 and ${MAX_BATCH_SIZE}, which is what a subscriber accepts`,
     );
   const { retentionMs } = config;
-  if (retentionMs !== undefined && (!Number.isSafeInteger(retentionMs) || retentionMs < 1))
+  if (
+    retentionMs !== undefined &&
+    (!Number.isSafeInteger(retentionMs) || retentionMs < 1 || retentionMs > MAX_RETENTION_MS)
+  )
     problems.push(
-      `the retention must be a positive whole number of milliseconds, not ${String(retentionMs)}`,
+      `the retention must be a positive whole number of milliseconds up to ${MAX_RETENTION_MS} (3,650 days), not ${String(retentionMs)}`,
     );
   return problems.length === 0 ? ok(undefined) : err({ kind: 'invalid-configuration', problems });
 }
