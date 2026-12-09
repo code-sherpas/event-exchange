@@ -1,5 +1,19 @@
 # @code-sherpas/event-exchange
 
+## 0.2.0
+
+### Minor Changes
+
+- 835639e: A subscription that only reacts can be declared with `initialCopy: false`: it activates without reading the publisher's current state and receives what is recorded from the moment it was registered. Left out, `initialCopy` is `true` and nothing changes. The protocol and the publisher are the same.
+
+### Patch Changes
+
+- ee8a3d6: `nodeListener` no longer brings the process down when a request cannot be read as one. A
+  `Host` that is not a host, or a target that is not a URL, is refused with 400
+  (`malformed-request`) and its reason; a method a `Request` cannot carry, such as `TRACE`, with
+  405; a handler that throws instead of answering, with 500. Before, any of them threw outside the
+  listener's promise and, behind `http.createServer`, ended the process — without credentials.
+
 ## 0.1.1
 
 ### Patch Changes
