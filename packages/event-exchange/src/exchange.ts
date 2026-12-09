@@ -25,7 +25,11 @@ import {
   type RequestHandler,
 } from './http/server.js';
 import { createHttpPublisherClient, createHttpSubscriberClient } from './http/client.js';
-import { toNodeListener } from './http/node.js';
+import {
+  DEFAULT_MAX_DISCARDED_BODY_BYTES,
+  createNodeListener,
+  type toNodeListener,
+} from './http/node.js';
 import { joinUrl, routes } from './http/routes.js';
 import { runCommandLine, type CommandLineOutcome } from './cli.js';
 
@@ -203,6 +207,7 @@ export function createEventExchange<Transaction>(
   if (publisherRunner !== undefined) publisher?.onRecorded(publisherRunner.wake);
   if (subscriberRunner !== undefined) subscriber?.onReceived(subscriberRunner.wake);
 
+  const maxRequestBodyBytes = config.maxRequestBodyBytes ?? DEFAULT_MAX_REQUEST_BODY_BYTES;
   const handleRequest = createBoundedRequestHandler(
     {
       basePath: config.basePath,
@@ -210,14 +215,17 @@ export function createEventExchange<Transaction>(
       ...(publisher === undefined ? {} : { publisher }),
       ...(subscriber === undefined ? {} : { subscriber }),
     },
-    config.maxRequestBodyBytes ?? DEFAULT_MAX_REQUEST_BODY_BYTES,
+    maxRequestBodyBytes,
   );
+  // A body over the limit is let arrive, and dropped, up to four times the limit — so the
+  // caller receives the 413 — and never less than what `toNodeListener` lets arrive on its own.
+  const maxDiscardedBodyBytes = Math.max(DEFAULT_MAX_DISCARDED_BODY_BYTES, 4 * maxRequestBodyBytes);
 
   return ok({
     publisher,
     subscriber,
     handleRequest,
-    nodeListener: toNodeListener(handleRequest, config.reporter),
+    nodeListener: createNodeListener(handleRequest, config.reporter, maxDiscardedBodyBytes),
     start() {
       const checked: ResultAsync<void, RetiredTypeStillSubscribed | StoreFailure> =
         publisher === undefined ? okAsync(undefined) : publisher.checkNoRetiredTypeIsSubscribed();
