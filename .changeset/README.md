@@ -1,22 +1,6 @@
 # Changesets
 
-This folder is managed by [changesets](https://github.com/changesets/changesets).
-
-Every change to the public API of `@code-sherpas/pharos-tokens` — adding, modifying, or removing tokens — must include a changeset.
-
-## Quick reference
-
-- `pnpm changeset` — record a new change (pick patch / minor / major).
-- `pnpm changeset version` — consume all pending changesets, bump `package.json`, and write the changelog.
-- `pnpm release` — build and publish to npm (CI only).
-
-## Semver policy for pharos-tokens
-
-| Change                                         | Bump             |
-| ---------------------------------------------- | ---------------- |
-| Rename or remove a token                       | major (breaking) |
-| Add a new token                                | minor            |
-| Adjust a token value without renaming/removing | patch            |
-| Internal build/tooling change                  | patch            |
-
-For colors: adjusting a hue slightly is a patch. Replacing `color.primary.500` with a different visual meaning is major.
+Every change to a package carries a changeset: run `pnpm changeset`, choose the bump and
+describe the change for whoever reads the changelog. The three packages are one `fixed`
+group, so they are always released together, with the same version. Releasing is in
+`docs/release-setup.md`, and why the configuration is what it is, in `AGENTS.md`.
