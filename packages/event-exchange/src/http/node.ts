@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
 import { Result, ResultAsync, err, ok } from 'neverthrow';
+import type { FailureReporter, ReportedFailure } from '../ports.js';
 import type { ErrorBody } from './routes.js';
 import type { RequestHandler } from './server.js';
 
@@ -18,8 +19,8 @@ type MalformedRequest =
 /**
  * Something failed that no request is known to cause: building the `Request` from a URL
  * and headers Node already accepted, the handler throwing or rejecting instead of
- * answering, or its answer not being written. A defect, answered with a 500 while the
- * headers are not yet sent.
+ * answering, or its answer not being written. A defect: answered with a 500 while the
+ * headers are not yet sent, and reported as `request-failed`.
  */
 type InternalFailure = {
   readonly kind: 'request-not-built' | 'handler-failed';
@@ -119,28 +120,92 @@ function writeAnswer(
   })).andThen((body) => writeToNode(response, webResponse, body));
 }
 
-/** What the 500 says; it cannot throw, whatever was thrown or rejected. */
-function describeCause(cause: unknown): string {
-  return cause instanceof Error ? cause.message : 'the request could not be answered';
-}
+/**
+ * What the 500 says, always the same: what failed is the application's defect, and its
+ * message can name internals the caller has no business reading. It goes to the reporter.
+ */
+const INTERNAL_ERROR_BODY = errorBody('internal-error', 'the request could not be answered');
 
 const writeFailureToNode = Result.fromThrowable(
-  (response: ServerResponse, failure: InternalFailure) => {
+  (response: ServerResponse) => {
     if (response.headersSent) {
       response.destroy();
       return;
     }
-    writeRefusal(response, 500, errorBody('internal-error', describeCause(failure.cause)));
+    writeRefusal(response, 500, INTERNAL_ERROR_BODY);
   },
   () => 'the connection could not be answered' as const,
 );
 
 /** Answers a failure with a 500, or closes the connection; nothing escapes it. */
-function writeFailure(response: ServerResponse, failure: InternalFailure): void {
-  writeFailureToNode(response, failure).orElse(function closeConnection() {
+function writeFailure(response: ServerResponse): void {
+  writeFailureToNode(response).orElse(function closeConnection() {
     response.destroy();
     return ok(undefined);
   });
+}
+
+/**
+ * Where a failure goes when the application hands in no reporter, or its reporter fails:
+ * the process's standard error, which every host keeps. A failure nobody recovers from is
+ * reported whether or not anyone opted in.
+ */
+function reportToStandardError(failure: ReportedFailure, reporterFailure?: unknown): void {
+  if (reporterFailure === undefined) console.error('event-exchange:', failure);
+  else console.error('event-exchange: the failure reporter failed on', failure, reporterFailure);
+}
+
+const standardErrorReporter: FailureReporter = { report: reportToStandardError };
+
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as { then?: unknown }).then === 'function'
+  );
+}
+
+const callReporter = Result.fromThrowable(
+  (reporter: FailureReporter, failure: ReportedFailure): unknown =>
+    // `report` is declared to return nothing, but an `async` one returns a promise.
+    (reporter.report as (failure: ReportedFailure) => unknown)(failure),
+  (cause) => cause,
+);
+
+/**
+ * Hands the failure to the reporter. A reporter that throws, or returns a promise that
+ * rejects, does not bring the process down: what it failed on goes to standard error.
+ */
+function reportSafely(reporter: FailureReporter, failure: ReportedFailure): void {
+  const called = callReporter(reporter, failure);
+  if (called.isErr()) {
+    reportToStandardError(failure, called.error);
+    return;
+  }
+  if (!isPromiseLike(called.value)) return;
+  void ResultAsync.fromPromise(called.value, (cause) => cause).orElse(
+    function reporterRejected(cause) {
+      reportToStandardError(failure, cause);
+      return ok(undefined);
+    },
+  );
+}
+
+/** What is reported: where the request was going and why it failed, never its body. */
+function requestFailed(
+  method: string,
+  url: URL,
+  failure: InternalFailure,
+  headersSent: boolean,
+): ReportedFailure {
+  return {
+    kind: 'request-failed',
+    reason: failure.kind,
+    method,
+    path: url.pathname,
+    headersSent,
+    cause: failure.cause,
+  };
 }
 
 /**
@@ -149,10 +214,16 @@ function writeFailure(response: ServerResponse, failure: InternalFailure): void 
  * mount path from `url` and keeps it in `originalUrl`, so the handler sees the whole path.
  *
  * Nothing a caller sends makes it throw: a request that cannot be read as one is refused
- * with its reason, and a handler that throws or rejects is answered with a 500.
+ * with its reason and not reported, because it is the caller's mistake. Anything else that
+ * fails — the `Request` not being built, the handler throwing or rejecting, its answer not
+ * being written — is answered with a 500 whose body says only `internal-error`, or the
+ * connection is closed when the headers had already gone, and it is reported once, as
+ * `request-failed`, to `reporter`. `createEventExchange` hands in its own; called on its own,
+ * without one, the failure goes to standard error.
  */
 export function toNodeListener(
   handler: RequestHandler,
+  reporter: FailureReporter = standardErrorReporter,
 ): (request: NodeRequest, response: ServerResponse) => void {
   const callHandler = ResultAsync.fromThrowable(handler, (cause): InternalFailure => ({
     kind: 'handler-failed',
@@ -167,12 +238,17 @@ export function toNodeListener(
       writeRefusal(response, status, body);
       return;
     }
-    void buildRequest(url.value, request, method)
+    const target = url.value;
+    void buildRequest(target, request, method)
       .asyncAndThen(callHandler)
       .andThen((webResponse) => writeAnswer(response, webResponse))
       .match(
         () => undefined,
-        (failure) => writeFailure(response, failure),
+        function answerAndReport(failure) {
+          const headersSent = response.headersSent;
+          writeFailure(response);
+          reportSafely(reporter, requestFailed(method, target, failure, headersSent));
+        },
       );
   };
 }

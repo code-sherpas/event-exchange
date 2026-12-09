@@ -129,9 +129,17 @@ processing an event and deleting it from the inbox commit together; nothing is e
   `nodeListener`, before the caller is identified, a request that cannot be read as one is
   refused with its reason and not reported — it is the caller's mistake: a `Host` that is not a
   host, or a target that is not a URL (400, `malformed-request`); a method a `Request` cannot
-  carry, such as `TRACE` (405, `method-not-allowed`). A handler that throws or rejects instead
-  of answering is a 500 (`internal-error`). Either way the process keeps serving; the cells are
-  in `http/node.test.ts`.
+  carry, such as `TRACE` (405, `method-not-allowed`). Anything else that fails there is the
+  application's defect, never the caller's: the `Request` not being built from what Node
+  accepted, the handler throwing or rejecting instead of answering, or its answer not being
+  written. It is a 500 whose body is always `internal-error`, "the request could not be
+  answered" — what was thrown is never sent to the caller — or, when the headers had already
+  gone, the connection is closed; and it is reported once, as `request-failed`, with the
+  method, the path without its query, why it failed, whether the headers had gone, and what
+  was thrown — never the body nor the headers. `createEventExchange` hands its `reporter` to
+  `nodeListener`; `toNodeListener` called on its own, without one, writes it to standard error,
+  and so does a reporter that throws or rejects. Either way the process keeps serving; the
+  cells are in `http/node.test.ts`.
 - **Subscribe**: created (201); already existed (200); refused for an invalid request — no
   types, a delivery URL that is not HTTPS (400) — not authorized (403), unknown type (400) or
   different types (409); the publisher not answering (transient, retried).
