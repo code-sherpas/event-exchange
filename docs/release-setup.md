@@ -4,7 +4,7 @@ What a person with access to the organization's GitHub and npm does once, for
 `.github/workflows/release.yml` to publish. The workflow mirrors the one in
 `code-sherpas/pharos-tokens`, whose `docs/release-setup.md` explains the reasons at length.
 
-## 1. The repository
+## 1. The repository (done on 2026-12-08)
 
 ```sh
 gh repo create code-sherpas/event-exchange --public \
@@ -71,12 +71,11 @@ JSON
 ## 2. The release app
 
 The organization's release GitHub App, `code-sherpas-releases`, is installed for every
-repository of the organization. The workflow names it by its client id,
-`Iv23lieM49a0M6cNMdHW`, written in `release.yml` as `pharos-react` does: it is a public
-identifier, not a credential. The one secret is its private key: add
-`RELEASE_APP_PRIVATE_KEY` to this repository's Actions secrets, with the same value
-`pharos-react` uses. It is what lets the «Version packages» pull request run the checks the
-merge queue needs.
+repository of the organization. `release.yml` names it by its client id,
+`Iv23lieM49a0M6cNMdHW`, as `pharos-react` does: a public identifier, not a credential. Its
+private key is the organization secret `RELEASE_APP_PRIVATE_KEY`, which every repository
+already sees: there is nothing to add here. It is what lets the «Version packages» pull
+request run the checks the merge queue needs.
 
 ## 3. npm
 
