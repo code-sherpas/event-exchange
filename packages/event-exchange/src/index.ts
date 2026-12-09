@@ -87,5 +87,11 @@ export {
   type SubscriberSubscription,
 } from './subscriptions.js';
 export { continueTrace, currentTraceparent } from './trace.js';
-export { describeError, summarizeError, type ErrorSummary } from './foreign-errors.js';
+export {
+  describeError,
+  redactError,
+  summarizeError,
+  type ErrorSummary,
+  type RedactedError,
+} from './foreign-errors.js';
 export type * from './ports.js';

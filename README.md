@@ -139,7 +139,7 @@ import {
 } from '@code-sherpas/event-exchange-oauth2';
 import { userChangedV1, userDeletedV1 } from '@code-sherpas/identity-web-service-events';
 import { environment } from '../environment.js';
-import { errorTracking } from '../error-tracking.js';
+import { errorTrackingReporter } from './reporter.js';
 import { prisma } from '../prisma.js';
 import { eventExchangeDatabase, type Transaction } from './database.js';
 
@@ -191,7 +191,7 @@ export function createIdentityEventExchange(): Result<
         applications: { [environment.ALEXANDRIA_CLIENT_ID]: 'alexandria-web-application' },
       }),
       credentials,
-      reporter: { report: (failure) => errorTracking.capture(failure) },
+      reporter: errorTrackingReporter, // see «What is reported»
       leases: createPostgresLeaseStore(eventExchangeDatabase.pool),
       publisher: {
         eventTypes: [
@@ -312,7 +312,7 @@ import {
   type UserDeletedV1,
 } from '@code-sherpas/identity-web-service-events';
 import { environment } from '../environment.js';
-import { errorTracking } from '../error-tracking.js';
+import { errorTrackingReporter } from './reporter.js';
 import { forgetPerson, keepPerson, type PeopleFailure } from '../people/people.js';
 import { eventExchangeDatabase, type Transaction } from './database.js';
 
@@ -368,7 +368,7 @@ export function createAlexandriaEventExchange(): Result<
         applications: { [environment.IDENTITY_CLIENT_ID]: 'identity-web-service' },
       }),
       credentials,
-      reporter: { report: (failure) => errorTracking.capture(failure) },
+      reporter: errorTrackingReporter, // see «What is reported»
       leases: createPostgresLeaseStore(eventExchangeDatabase.pool),
       subscriber: {
         baseUrl: environment.EVENT_EXCHANGE_BASE_URL, // https://alexandria.example/event-exchange
@@ -727,8 +727,33 @@ report still carries is written for it: the `reason` your handler declares (belo
 subscription. The error itself, when the library has it
 at hand, comes to your reporter apart, as the second argument of `report(failure, origin)`:
 `origin.error` is what the store or your handler threw, as it was, message and detail included,
-for your own diagnosis — keep it only where you may keep personal data, or ignore it. The
-`StoreFailure` the library returns to your own calls keeps it in `cause`, as always. A
+for your own diagnosis. **What goes to error tracking of it goes through `redactError`**: the
+class, the code and the stack frames of the error and of every `cause` and every error an
+`AggregateError` gathers — never a message, nor the first line of a stack (`Name: message`),
+which can carry the value. That is the rule for every application that uses the library,
+identity-web-service and alexandria-web-application included:
+
+```ts
+// src/event-exchange/reporter.ts
+import {
+  redactError,
+  type FailureOrigin,
+  type FailureReporter,
+  type ReportedFailure,
+} from '@code-sherpas/event-exchange';
+import { errorTracking } from '../error-tracking.js';
+
+/** The failure as it is, and of the error it came from only what `redactError` keeps. */
+function reportToErrorTracking(failure: ReportedFailure, origin?: FailureOrigin): void {
+  errorTracking.capture(
+    origin === undefined ? failure : { ...failure, origin: redactError(origin.error) },
+  );
+}
+
+export const errorTrackingReporter: FailureReporter = { report: reportToErrorTracking };
+```
+
+The `StoreFailure` the library returns to your own calls keeps the error in `cause`, as always. A
 `transient` or `permanent` failure your handler returns is kept and reported with the `reason`
 you write, so write it without values: `describeError(cause)` gives the class and code the
 library uses.

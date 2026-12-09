@@ -145,8 +145,12 @@ reaches the application's code and nothing else:
   `unsubscribe` — the `StoreFailure` carries it in `cause`, as before;
 - where the library reports a failure that came from it, it hands it to the `FailureReporter` as
   the report's second argument, `origin`, apart from the failure: `report(failure, { error })`.
-  The failure carries no text of an error the library did not make; the origin is for wherever
-  the application may keep values, or for nowhere. When the reporter fails, the failure goes to
+  The failure carries no text of an error the library did not make. Of the origin, decided by
+  David on 2026-12-09, what goes to error tracking goes through `redactError`: the class, the
+  code and the stack frames of the error and of every `cause` and every error an
+  `AggregateError` gathers, never a message nor a stack's first line (`Name: message`). It is
+  the rule for every application's reporter, identity-web-service's and
+  alexandria-web-application's included. When the reporter fails, the failure goes to
   standard error with the class and code of what the reporter threw — never its text, which can
   quote the origin it was handed — and the origin does not. `toNodeListener` used on its own,
   without a reporter, writes only the failure: the error the handler threw, and its stack, go
@@ -178,7 +182,8 @@ message of an answer another application gives with the library's error shape is
 own text on the other side (see «What a validator says»); an answer from something in front of
 it — a proxy, a framework's error handler — is not told apart.
 
-**Upgrading.** A `lastError` stored before the upgrade keeps its text until its queue moves
+**Upgrading** (decided by David on 2026-12-09: the stored texts are not rewritten). A
+`lastError` stored before the upgrade keeps its text until its queue moves
 again or is resumed, and `status` shows it meanwhile. A queue that was retrying at the upgrade
 can report it once more, as `processing-failing-for-an-hour` or `delivery-failing-for-an-hour`,
 when its hour comes before its next attempt. The stored texts are not rewritten: nothing that

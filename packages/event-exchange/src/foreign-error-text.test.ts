@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { errAsync } from 'neverthrow';
 import { toEnvelope, type LoggedEvent } from './events.js';
-import { describeError, summarizeError } from './foreign-errors.js';
+import { describeError, redactError, summarizeError } from './foreign-errors.js';
 import type { FailureOrigin, ReportedFailure, StoreFailure } from './ports.js';
 import { report } from './reporting.js';
 import { createRunner } from './runner.js';
@@ -360,5 +360,88 @@ describe('a reporter that fails with an error quoting the origin it was handed',
       );
     });
     expect(JSON.stringify(standardError.mock.calls)).not.toContain(EMAIL);
+  });
+});
+
+describe('what error tracking may receive of the origin', () => {
+  function serialized(error: unknown): string {
+    return JSON.stringify(redactError(error));
+  }
+
+  it('is the class, the code and the frames of its stack, without the message nor the first line', () => {
+    const error = new DatabaseError();
+    const redacted = redactError(error);
+
+    expect(redacted).toMatchObject({ className: 'DatabaseError', code: '23505' });
+    expect(redacted.frames.length).toBeGreaterThan(0);
+    for (const frame of redacted.frames) expect(frame).toMatch(/^at /);
+    expect(error.stack?.split('\n')[0]).toContain(EMAIL);
+    expect(serialized(error)).not.toContain(EMAIL);
+    expect(serialized(error)).not.toContain('duplicate key');
+    expect(JSON.parse(serialized(error))).toEqual(redacted);
+  });
+
+  it('leaves out every line of a message that spans several', () => {
+    const error = new Error(`the person:\n  email ${EMAIL}\n  at home`);
+    expect(error.stack).toContain(EMAIL);
+    expect(serialized(error)).not.toContain(EMAIL);
+    expect(serialized(error)).not.toContain('at home');
+  });
+
+  it('does the same with its cause, and the cause of its cause', () => {
+    const error = new Error('could not keep the person', {
+      cause: new Error('the write failed', { cause: new DatabaseError() }),
+    });
+    const redacted = redactError(error);
+
+    expect(redacted).toMatchObject({
+      className: 'Error',
+      cause: { className: 'Error', cause: { className: 'DatabaseError', code: '23505' } },
+    });
+    expect(redacted.cause?.cause?.frames.length).toBeGreaterThan(0);
+    expect(serialized(error)).not.toContain(EMAIL);
+  });
+
+  it('does the same with each error an AggregateError gathers, whose messages repeat', () => {
+    const error = new AggregateError(
+      [new DatabaseError(), new TypeError(`no ${EMAIL}`)],
+      `two failures: ${EMAIL}; no ${EMAIL}`,
+    );
+    const redacted = redactError(error);
+
+    expect(redacted.errors).toEqual([
+      expect.objectContaining({ className: 'DatabaseError', code: '23505' }),
+      expect.objectContaining({ className: 'TypeError' }),
+    ]);
+    expect(serialized(error)).not.toContain(EMAIL);
+  });
+
+  it('is only the class and the code when there is no stack', () => {
+    const withoutStack = new DatabaseError();
+    Object.defineProperty(withoutStack, 'stack', { value: undefined });
+    expect(redactError(withoutStack)).toEqual({
+      className: 'DatabaseError',
+      code: '23505',
+      frames: [],
+    });
+    expect(redactError(EMAIL)).toEqual({ className: 'string', frames: [] });
+    expect(serialized({ message: EMAIL, cause: EMAIL })).not.toContain(EMAIL);
+  });
+
+  it('ends on a chain of causes that loops', () => {
+    const first = new Error(EMAIL);
+    const second = new Error(EMAIL, { cause: first });
+    Object.assign(first, { cause: second });
+    expect(serialized(first)).not.toContain(EMAIL);
+  });
+
+  it('never throws on an error that throws when it is read', () => {
+    const hostile = new Proxy(new Error(EMAIL), {
+      get() {
+        throw new Error(EMAIL);
+      },
+    });
+    expect(() => redactError(hostile)).not.toThrow();
+    expect(serialized(hostile)).not.toContain(EMAIL);
   });
 });
