@@ -49,19 +49,18 @@ export class MemoryTransaction {
 /** Makes every operation of a store fail, as a database that went away would. */
 export class Outage {
   private down = false;
-  start(): void {
+  private cause: unknown = new Error('the database is unavailable');
+  /** From now on every operation fails, with `cause` as what the database threw when given. */
+  start(cause?: unknown): void {
     this.down = true;
+    if (cause !== undefined) this.cause = cause;
   }
   end(): void {
     this.down = false;
   }
   guard<T>(operation: string, work: () => T): ResultAsync<T, StoreFailure> {
     return this.down
-      ? errAsync({
-          kind: 'store-failure',
-          operation,
-          cause: new Error('the database is unavailable'),
-        })
+      ? errAsync({ kind: 'store-failure', operation, cause: this.cause })
       : okAsync(work());
   }
 }

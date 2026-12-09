@@ -6,6 +6,7 @@ import type {
   Clock,
   DiscardCause,
   DiscardedInbox,
+  FailureOrigin,
   FailureReporter,
   InboxSummary,
   LeaseGuard,
@@ -35,6 +36,7 @@ import { continueTrace } from './trace.js';
 import { noLeaseRequired, systemClock } from './defaults.js';
 import type { ConfigurationError } from './publisher.js';
 import { report } from './reporting.js';
+import { describeError } from './foreign-errors.js';
 
 /** What a handler receives: the state of one aggregate, from an event or from the initial copy. */
 export interface ReceivedState<Data> {
@@ -187,8 +189,20 @@ export const MAX_DISCARDED_EVENTS_REPORTED = 1000;
 /** Events processed from one inbox in one pass. */
 const MAX_EVENTS_PER_PASS = 200;
 
+/**
+ * A handler threw, or its result rejected, instead of returning a failure: permanent. `error`
+ * is what it threw, as it was, which can quote the event's data: only its class and code are
+ * kept, and it goes to the application's reporter as the origin of a report.
+ */
+type HandlerThrew = {
+  readonly kind: 'handler-threw';
+  readonly type: string;
+  readonly error: unknown;
+};
+
 type ProcessingFailure =
   | HandlerFailure
+  | HandlerThrew
   | SchemaViolation
   | StoreFailure
   | { readonly kind: 'unexpected'; readonly reason: string };
@@ -198,6 +212,7 @@ type SubscribingFailure =
   | StoreFailure
   | SchemaViolation
   | HandlerFailure
+  | HandlerThrew
   | { readonly kind: 'unexpected'; readonly reason: string }
   /** Another instance took the runner's lease mid-way: it carries on, nothing failed. */
   | { readonly kind: 'lease-lost' };
@@ -233,6 +248,7 @@ function validateConfiguration<T>(config: SubscriberConfig<T>): Result<void, Con
   return problems.length === 0 ? ok(undefined) : err({ kind: 'invalid-configuration', problems });
 }
 
+/** What the subscriber keeps as a last error and reports: never the text of an error it did not make. */
 function describe(failure: SubscribingFailure | ProcessingFailure): string {
   switch (failure.kind) {
     case 'unreachable':
@@ -241,15 +257,36 @@ function describe(failure: SubscribingFailure | ProcessingFailure): string {
     case 'refused':
       return `refused with ${failure.status} ${failure.code}: ${failure.message}`;
     case 'store-failure':
-      return `the store failed to ${failure.operation}: ${String(failure.cause)}`;
+      return `the store failed to ${failure.operation}: ${describeError(failure.cause)}`;
     case 'schema-violation':
       return describeSchemaViolation(failure.type, failure.where);
+    case 'handler-threw':
+      return `the handler of ${failure.type} failed unexpectedly: ${describeError(failure.error)}`;
     case 'transient':
     case 'permanent':
     case 'unexpected':
       return failure.reason;
     case 'lease-lost':
       return 'another instance took over';
+  }
+}
+
+/** The error a failure came from, for the application's reporter, when it is one the library did not make. */
+function originOf(failure: SubscribingFailure | ProcessingFailure): FailureOrigin | undefined {
+  switch (failure.kind) {
+    case 'store-failure':
+      return { error: failure.cause };
+    case 'handler-threw':
+      return { error: failure.error };
+    case 'unreachable':
+    case 'credentials-rejected':
+    case 'refused':
+    case 'schema-violation':
+    case 'transient':
+    case 'permanent':
+    case 'unexpected':
+    case 'lease-lost':
+      return undefined;
   }
 }
 
@@ -260,6 +297,7 @@ function classify(failure: ProcessingFailure): FailureClass {
       return 'transient';
     case 'permanent':
     case 'schema-violation':
+    case 'handler-threw':
     case 'unexpected':
       return 'permanent';
   }
@@ -305,19 +343,18 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
     declared: SubscribedEventType<Transaction>,
     state: ReceivedState<unknown>,
     transaction: Transaction,
-  ): ResultAsync<void, HandlerFailure | { readonly kind: 'unexpected'; readonly reason: string }> {
-    const unexpected = (error: unknown) => ({
-      kind: 'unexpected' as const,
-      reason: `the handler of ${declared.type} failed unexpectedly: ${error instanceof Error ? error.message : String(error)}`,
-    });
+  ): ResultAsync<void, HandlerFailure | HandlerThrew> {
+    function threw(error: unknown): HandlerThrew {
+      return { kind: 'handler-threw', type: declared.type, error };
+    }
     // A handler that throws, or whose result rejects, failed in a way it did not declare.
-    const started = Result.fromThrowable(() => declared.handle(state, transaction), unexpected)();
+    const started = Result.fromThrowable(() => declared.handle(state, transaction), threw)();
     if (started.isErr()) return errAsync(started.error);
-    type Outcome = Result<void, HandlerFailure | ReturnType<typeof unexpected>>;
+    type Outcome = Result<void, HandlerFailure | HandlerThrew>;
     return new ResultAsync(
       Promise.resolve(started.value).then(
         (result): Outcome => result,
-        (error: unknown): Outcome => err(unexpected(error)),
+        (error: unknown): Outcome => err(threw(error)),
       ),
     );
   }
@@ -588,6 +625,7 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
       case 'schema-violation':
       case 'transient':
       case 'permanent':
+      case 'handler-threw':
       case 'unexpected':
       case 'lease-lost':
         break;
@@ -599,12 +637,11 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
     const nextAttemptAt = new Date(now.getTime() + transientWait(attempts));
     let longFailureReported = previous.longFailureReported;
     if (!longFailureReported && now.getTime() - failingSince.getTime() >= LONG_FAILURE_MS) {
-      report(reporter, {
-        kind: 'subscribing-failing-for-an-hour',
-        publisher,
-        failingSince,
-        lastError: message,
-      });
+      report(
+        reporter,
+        { kind: 'subscribing-failing-for-an-hour', publisher, failingSince, lastError: message },
+        originOf(failure),
+      );
       longFailureReported = true;
     }
     return {
@@ -843,13 +880,17 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
           processing: { kind: 'stopped', stoppedAt: now, lastError: next.lastError },
         }).map((saved) => {
           if (saved)
-            report(reporter, {
-              kind: 'processing-stopped',
-              subscriptionId: subscription.id,
-              publisher: subscription.publisher,
-              position: position ?? subscription.lastReceivedPosition,
-              lastError: next.lastError,
-            });
+            report(
+              reporter,
+              {
+                kind: 'processing-stopped',
+                subscriptionId: subscription.id,
+                publisher: subscription.publisher,
+                position: position ?? subscription.lastReceivedPosition,
+                lastError: next.lastError,
+              },
+              originOf(failure),
+            );
         });
     }
   }
@@ -909,6 +950,7 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
           case 'transient':
           case 'permanent':
           case 'schema-violation':
+          case 'handler-threw':
           case 'unexpected':
             return failProcessing(subscription, health, undefined, failure);
         }

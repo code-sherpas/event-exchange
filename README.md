@@ -711,8 +711,24 @@ subscriber asks for the page that holds it, naming the aggregate and never its d
 subscription refused at start, credentials refused, a runner whose database has been down for an
 hour, and a request `nodeListener` could not answer because of a defect — the handler throwing or
 rejecting, or a `Request` it could not build — (`request-failed`, a 500, with the method, the path
-and what was thrown, never the body). A retry that recovers is never reported, nor a request
-refused for the caller's own mistake.
+and the class of what was thrown, never the body). A retry that recovers is never reported, nor a
+request refused for the caller's own mistake.
+
+**No report carries the text of an error the library did not make**, and neither does a last
+error, `status` or the command line: what your database or your handler throws can quote a
+value — Postgres writes `invalid input syntax for type uuid: "ana@example.com"`, and
+`Key (email)=(…)` into a uniqueness violation's detail. They name what failed instead: the
+operation, the class of the error and its code, as in
+`the store failed to run a transaction: DatabaseError, code 23505` or
+`the handler of user.changed.v1 failed unexpectedly: DatabaseError, code 22P02`. So a
+`ReportedFailure` can go to error tracking as it is. The error itself, when the library has it
+at hand, comes to your reporter apart, as the second argument of `report(failure, origin)`:
+`origin.error` is what the store or your handler threw, as it was, message and detail included,
+for your own diagnosis — keep it only where you may keep personal data, or ignore it. The
+`StoreFailure` the library returns to your own calls keeps it in `cause`, as always. A
+`transient` or `permanent` failure your handler returns is kept and reported with the `reason`
+you write, so write it without values: `describeError(cause)` gives the class and code the
+library uses.
 
 It also reports, as `unprocessed-events-discarded`, the events a subscription had received and
 not processed when it is unsubscribed, or replaced at start by another subscription for the same

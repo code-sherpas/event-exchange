@@ -1,8 +1,9 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
 import { Result, ResultAsync, err, ok } from 'neverthrow';
-import type { FailureReporter, ReportedFailure } from '../ports.js';
+import type { FailureOrigin, FailureReporter, ReportedFailure } from '../ports.js';
 import { report, standardErrorReporter } from '../reporting.js';
+import { summarizeError } from '../foreign-errors.js';
 import type { ErrorBody } from './routes.js';
 import type { RequestHandler } from './server.js';
 
@@ -28,17 +29,9 @@ type InternalFailure = {
   readonly cause: unknown;
 };
 
-/**
- * Why the `Request` could not be built, without what was thrown: `Headers` quotes the name or
- * the value it refuses in its message, and a header can carry a credential or personal data.
- * The error's name is kept, which says which check refused it.
- */
-function withholdHeaders(cause: unknown): InternalFailure {
-  const name = cause instanceof Error ? cause.name : typeof cause;
-  const withheld = new Error(
-    `the Request could not be built from what Node accepted (${name}); its message is withheld because it can quote a header`,
-  );
-  return { kind: 'request-not-built', cause: withheld };
+/** Why the `Request` could not be built: its class and code are all that is reported of it. */
+function requestNotBuilt(cause: unknown): InternalFailure {
+  return { kind: 'request-not-built', cause };
 }
 
 /** The methods a `Request` cannot carry: the Fetch standard forbids them. */
@@ -94,7 +87,7 @@ const buildRequest = Result.fromThrowable((url: URL, request: NodeRequest, metho
     headers,
     ...(hasBody ? { body: Readable.toWeb(request) as ReadableStream, duplex: 'half' } : {}),
   } as RequestInit);
-}, withholdHeaders);
+}, requestNotBuilt);
 
 /** The URL the request names, or why it names none. */
 function urlOf(request: NodeRequest, method: string): Result<URL, MalformedRequest> {
@@ -156,7 +149,10 @@ function writeFailure(response: ServerResponse): void {
   });
 }
 
-/** What is reported: where the request was going and why it failed, never its body. */
+/**
+ * What is reported: where the request was going and why it failed — the class and code of what
+ * was thrown — never its body, its headers nor what was thrown says.
+ */
 function requestFailed(
   method: string,
   url: URL,
@@ -169,8 +165,21 @@ function requestFailed(
     method,
     path: url.pathname,
     headersSent,
-    cause: failure.cause,
+    error: summarizeError(failure.cause),
   };
+}
+
+/**
+ * What the handler threw, for the application's reporter only. Not when the `Request` could
+ * not be built: `Headers` quotes the header it refused, and a header can carry a credential.
+ */
+function originOf(failure: InternalFailure): FailureOrigin | undefined {
+  switch (failure.kind) {
+    case 'handler-failed':
+      return { error: failure.cause };
+    case 'request-not-built':
+      return undefined;
+  }
 }
 
 /**
@@ -213,7 +222,7 @@ export function toNodeListener(
           const headersSent = response.headersSent;
           writeFailure(response);
           // It has already been answered: `report` hands it over and never fails.
-          report(reporter, requestFailed(method, target, failure, headersSent));
+          report(reporter, requestFailed(method, target, failure, headersSent), originOf(failure));
         },
       );
   };

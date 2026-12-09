@@ -278,6 +278,12 @@ export async function startCopy(
     readonly initialCopy?: boolean;
     /** The largest body its routes read; the library's default when left out. */
     readonly maxRequestBodyBytes?: number;
+    /**
+     * How its handlers treat a write that fails: `declared`, the default, returns it as a
+     * transient failure; `not-expected` assumes the write cannot fail, so what the database
+     * throws escapes the handler, as in an application with that bug.
+     */
+    readonly failedWrites?: 'declared' | 'not-expected';
   } = {},
 ): Promise<CopyApplication> {
   const db = await createTestDatabase();
@@ -297,17 +303,23 @@ export async function startCopy(
   ) {
     if (state.failHandlerWith !== undefined)
       return errAsync({ kind: state.failHandlerWith, reason: 'told to fail' } as const);
-    return ResultAsync.fromPromise(
-      (async () => {
-        await write();
-        await client.query('insert into applied (type, subject, version) values ($1, $2, $3)', [
-          type,
-          subject,
-          version,
-        ]);
-      })(),
-      (cause) => ({ kind: 'transient' as const, reason: String(cause) }),
-    );
+    async function writeAndMarkApplied(): Promise<void> {
+      await write();
+      await client.query('insert into applied (type, subject, version) values ($1, $2, $3)', [
+        type,
+        subject,
+        version,
+      ]);
+    }
+    switch (options.failedWrites ?? 'declared') {
+      case 'declared':
+        return ResultAsync.fromPromise(writeAndMarkApplied(), () => ({
+          kind: 'transient' as const,
+          reason: 'the copy could not be written',
+        }));
+      case 'not-expected':
+        return ResultAsync.fromSafePromise(writeAndMarkApplied());
+    }
   }
 
   const handlers = {

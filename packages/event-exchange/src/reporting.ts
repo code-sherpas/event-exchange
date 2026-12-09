@@ -1,5 +1,5 @@
 import { Result, ResultAsync, ok } from 'neverthrow';
-import type { FailureReporter, ReportedFailure } from './ports.js';
+import type { FailureOrigin, FailureReporter, ReportedFailure } from './ports.js';
 
 /*
  * The one way the library hands a failure to the application's reporter. Lint refuses a
@@ -46,15 +46,27 @@ function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
   );
 }
 
+type Report = (failure: ReportedFailure, origin?: FailureOrigin) => unknown;
+
 const callReporter = Result.fromThrowable(
-  (reporter: FailureReporter, failure: ReportedFailure): unknown =>
+  (
+    reporter: FailureReporter,
+    failure: ReportedFailure,
+    origin: FailureOrigin | undefined,
+  ): unknown =>
     // `report` is declared to return nothing, but an `async` one returns a promise.
-    (reporter.report as (failure: ReportedFailure) => unknown)(failure),
+    origin === undefined
+      ? (reporter.report as Report)(failure)
+      : (reporter.report as Report)(failure, origin),
   reporterFailed,
 );
 
-function handOver(reporter: FailureReporter, failure: ReportedFailure): void {
-  const called = callReporter(reporter, failure);
+function handOver(
+  reporter: FailureReporter,
+  failure: ReportedFailure,
+  origin: FailureOrigin | undefined,
+): void {
+  const called = callReporter(reporter, failure, origin);
   if (called.isErr()) {
     void writeToStandardError(failure, called.error.cause);
     return;
@@ -72,11 +84,16 @@ function handOver(reporter: FailureReporter, failure: ReportedFailure): void {
 const handOverSafely = Result.fromThrowable(handOver, reporterFailed);
 
 /**
- * Hands the failure to the reporter, and never fails: a reporter that throws, or returns a
- * promise that rejects, sends the failure and why it could not be reported to standard
- * error, and the caller goes on. Not even standard error failing escapes it.
+ * Hands the failure to the reporter, with the error it came from when there is one, and never
+ * fails: a reporter that throws, or returns a promise that rejects, sends the failure and why
+ * it could not be reported to standard error, and the caller goes on. Not even standard error
+ * failing escapes it.
  */
-export function report(reporter: FailureReporter, failure: ReportedFailure): void {
+export function report(
+  reporter: FailureReporter,
+  failure: ReportedFailure,
+  origin?: FailureOrigin,
+): void {
   // Whatever happens here, the caller has nothing left to do about it.
-  void handOverSafely(reporter, failure);
+  void handOverSafely(reporter, failure, origin);
 }

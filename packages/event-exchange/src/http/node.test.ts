@@ -202,7 +202,9 @@ describe('a caller that goes away mid-request', () => {
 });
 
 describe('a handler that fails instead of answering', () => {
-  const thrown = new Error('the handler threw before answering, at db.internal:5432');
+  /** What it throws quotes a value, as what a database says can: an email. */
+  const EMAIL = 'ana.secret@example.com';
+  const thrown = new Error(`the handler threw before answering, at db.internal:5432, on ${EMAIL}`);
   const rejected = new Error('the handler rejected with secret internals');
   const noText: unknown = Object.create(null);
   const unreadable = new Error('the body could not be read');
@@ -223,13 +225,18 @@ describe('a handler that fails instead of answering', () => {
     );
 
   it.each([
-    ['throws', throwing, thrown],
-    ['rejects', rejecting, rejected],
-    ['rejects with something that cannot be turned into text', rejectingWithNoText, noText],
-    ['answers with a body that cannot be read', brokenBody, unreadable],
+    ['throws', throwing, thrown, { className: 'Error' }],
+    ['rejects', rejecting, rejected, { className: 'Error' }],
+    [
+      'rejects with something that cannot be turned into text',
+      rejectingWithNoText,
+      noText,
+      { className: 'Object' },
+    ],
+    ['answers with a body that cannot be read', brokenBody, unreadable, { className: 'Error' }],
   ])(
-    'answers a fixed 500 when it %s, reports it once, and keeps serving',
-    async (_situation, handler, cause) => {
+    'answers a fixed 500 when it %s, reports it once by its class, hands what it threw apart, and keeps serving',
+    async (_situation, handler, cause, error) => {
       const reporter = new RecordingReporter();
       const port = await serve(toNodeListener(handler, reporter));
 
@@ -243,19 +250,25 @@ describe('a handler that fails instead of answering', () => {
           method: 'GET',
           path: '/event-exchange/nowhere',
           headersSent: false,
-          cause,
+          error,
         },
       ]);
+      expect(reporter.origins).toEqual([{ error: cause }]);
+      expect(reporter.origins[0]?.error).toBe(cause);
 
       expect((await sendRaw(port, UNKNOWN_ROUTE)).status).toBe(500);
       expect(reporter.kinds()).toEqual(['request-failed', 'request-failed']);
     },
   );
 
-  it('never sends what the error says to the caller', async () => {
-    const port = await serve(toNodeListener(throwing, new RecordingReporter()));
+  it('never sends what the error says to the caller, nor reports it', async () => {
+    const reporter = new RecordingReporter();
+    const port = await serve(toNodeListener(throwing, reporter));
     const answer = await sendRaw(port, UNKNOWN_ROUTE);
     expect(answer.body).not.toContain('db.internal');
+    expect(answer.body).not.toContain(EMAIL);
+    expect(JSON.stringify(reporter.reported)).not.toContain(EMAIL);
+    expect(JSON.stringify(reporter.reported)).not.toContain('db.internal');
   });
 
   it('closes the connection when the headers had already gone, and reports that they had', async () => {
@@ -271,7 +284,11 @@ describe('a handler that fails instead of answering', () => {
     expect(cut.status).toBe(200);
     expect(cut.body).not.toContain('internal-error');
     expect(reporter.reported).toEqual([
-      expect.objectContaining({ kind: 'request-failed', headersSent: true, cause: thrown }),
+      expect.objectContaining({
+        kind: 'request-failed',
+        headersSent: true,
+        error: { className: 'Error' },
+      }),
     ]);
     expect((await sendRaw(port, UNKNOWN_ROUTE)).status).toBe(200);
   });
@@ -300,15 +317,14 @@ describe('a handler that fails instead of answering', () => {
         method: 'POST',
         path: '/event-exchange/v1/deliveries',
         headersSent: false,
-        cause: expect.any(Error),
+        error: { className: 'TypeError' },
       },
     ]);
-    const cause =
-      reporter.reported[0]?.kind === 'request-failed' ? reporter.reported[0].cause : undefined;
-    expect(cause).toBeInstanceOf(Error);
-    expect(String((cause as Error).message)).not.toContain('personal@example.test');
-    expect(String((cause as Error).message)).not.toContain('bad header name');
-    expect(String((cause as Error).stack)).not.toContain('personal@example.test');
+    expect(JSON.stringify(reporter.reported)).not.toContain('personal@example.test');
+    expect(JSON.stringify(reporter.reported)).not.toContain('bad header name');
+    // What `Headers` threw quotes the header, which can carry a credential: not even the
+    // application's own reporter gets it.
+    expect(reporter.origins).toEqual([undefined]);
   });
 });
 
@@ -402,8 +418,9 @@ describe("createEventExchange's nodeListener", () => {
         method: 'POST',
         path: '/event-exchange/v1/deliveries',
         headersSent: false,
-        cause: broken,
+        error: { className: 'Error' },
       },
     ]);
+    expect(reporter.origins).toEqual([{ error: broken }]);
   });
 });
