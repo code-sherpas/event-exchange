@@ -187,6 +187,35 @@ describe('subscribing', () => {
     expect(copy[0]).toEqual({ id: 'p000', name: 'Renamed', version: 2 });
   });
 
+  it('takes no initial copy when it only reacts: what was recorded before it is not processed, what comes after is', async () => {
+    const publisher = await people();
+    await publisher.savePeople([
+      { id: 'ana', name: 'Ana' },
+      { id: 'bea', name: 'Bea' },
+    ]);
+    const school = await startCopy(
+      { issuer, clock, name: SCHOOL, publisherUrl: publisher.baseUrl },
+      { initialCopy: false },
+    );
+    publisher.audiences[SCHOOL] = school.baseUrl;
+    running.push(school);
+    await settle(school, publisher);
+    const status = await publisher.exchange.commandLine(['status']);
+    expect(status.output).toMatch(/to school-web-application[\s\S]*state: active/);
+    expect(await school.applied()).toBe(0);
+    expect(await school.copy()).toEqual([]);
+    await publisher.savePeople([
+      { id: 'ana', name: 'Ana María' },
+      { id: 'cris', name: 'Cris' },
+    ]);
+    await settle(publisher, school);
+    expect(await school.applied()).toBe(2);
+    expect(await school.copy()).toEqual([
+      { id: 'ana', name: 'Ana María', version: 2 },
+      { id: 'cris', name: 'Cris', version: 1 },
+    ]);
+  });
+
   it('delivers in batches of at most 100', async () => {
     const publisher = await people();
     const school = await copier(publisher);

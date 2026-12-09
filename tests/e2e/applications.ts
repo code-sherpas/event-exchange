@@ -271,6 +271,8 @@ export async function startCopy(
   common: Omit<Common, 'audiences'> & { readonly publisherUrl: string },
   options: {
     readonly types?: readonly ('person.changed.v1' | 'person.changed.v2' | 'person.deleted.v1')[];
+    /** Left out, the subscription takes the initial copy. */
+    readonly initialCopy?: boolean;
   } = {},
 ): Promise<CopyApplication> {
   const db = await createTestDatabase();
@@ -359,7 +361,13 @@ export async function startCopy(
     subscriber: {
       baseUrl: http.baseUrl,
       publishers: { [PEOPLE]: common.publisherUrl },
-      subscriptions: [{ publisher: PEOPLE, eventTypes: types.map((type) => handlers[type]) }],
+      subscriptions: [
+        {
+          publisher: PEOPLE,
+          eventTypes: types.map((type) => handlers[type]),
+          ...(options.initialCopy === undefined ? {} : { initialCopy: options.initialCopy }),
+        },
+      ],
       store: createPostgresSubscriberStore(db.database),
     },
   })._unsafeUnwrap();

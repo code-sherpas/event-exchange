@@ -3,8 +3,9 @@
 The transition tables and the outcomes of every operation of the library, as
 [Exhaustive State Coverage](https://github.com/code-sherpas/software-development-standards/blob/main/exhaustive-state-coverage.md)
 asks. The types that implement them are in `packages/event-exchange/src/subscriptions.ts`;
-each cell has its test, named after it, in `publisher-subscription.test.ts` and
-`subscriber-inbox.test.ts`, and each outcome in `outcomes.test.ts`.
+each cell has its test, named after it, in `publisher-subscription.test.ts`,
+`subscriber-subscribing.test.ts` and `subscriber-inbox.test.ts`, and each outcome in
+`outcomes.test.ts`.
 
 **Alerts.** Where a cell says _reported_, the library reports to the application's error
 tracking through its `FailureReporter`. Opening and resolving an alert for those cells is not
@@ -50,6 +51,32 @@ delivery, and before serving the initial copy or activating.
 | Initial copy | The initial copy and the activation are refused: not authorized (403); it stays in initial copy, and after 24 h it is reported as stuck | Refused: not stopped      | The initial copy and the activation work again                                                     |
 | Active       | Stopped at its next pass, nothing delivered; reported (`subscriber-no-longer-authorized`)                                               | —                         | —                                                                                                  |
 | Stopped      | Stays stopped                                                                                                                           | Refused: not authorized   | Resumed only by hand, like any stopped queue; it catches up from where it stopped, nothing skipped |
+
+## A declared subscription, in its subscriber, at start
+
+The subscriber asks for each declared subscription at start, and again until it is confirmed;
+the publisher answers with the subscription it has. What the subscriber does with the answer
+depends on whether it knows that subscription — it has it stored, with the same id — and on its
+declaration: one that **takes the initial copy** (`initialCopy` left out or `true`, for a
+projection) or one that **only reacts** (`initialCopy: false`). The declaration is not stored:
+each start follows the one it is deployed with. The protocol and the publisher are the same for
+both.
+
+| The publisher answers ↓ / the declaration →                                                   | Takes the initial copy                                                                                | Only reacts                                                                                                                        |
+| --------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| Created, in initial copy                                                                      | Stored; reads the initial copy, then activates                                                        | Stored; activates without reading: receives what is recorded from the registration on                                              |
+| In initial copy, and the subscriber knows it (it stopped mid-way, or the declaration changed) | Reads the initial copy from the start — the version rule absorbs what was read before — and activates | Activates without reading what is left; what the copy had already handed over stays where the handler put it                       |
+| In initial copy, and the subscriber does not know it (it stopped before storing it)           | Stored; reads the initial copy, then activates                                                        | Stored; activates without reading                                                                                                  |
+| Active or stopped, and the subscriber knows it (a restart, the declaration changed or not)    | Confirmed; nothing read                                                                               | Confirmed; nothing read. A copy is taken only when a subscription starts: taking one for it is unsubscribing and subscribing again |
+| Active or stopped, and the subscriber does not know it (its database lost it)                 | Unsubscribes and subscribes again at once, to rebuild the copy; what was pending goes with it         | Takes it as its own, at the state it is in: what the publisher had pending for it is delivered, nothing skipped                    |
+| Refused, or no answer                                                                         | Retried, as «Who classifies a failure» says                                                           | The same                                                                                                                           |
+
+Also refused at start, as a configuration error: an `initialCopy` that is neither `true` nor
+`false`.
+
+**Invariants.** A subscription that only reacts never reads the initial copy, so its handlers
+never receive a state whose `origin.kind` is `initial-copy`; it receives every event recorded
+from its registration on, as one that takes the copy does.
 
 ## A subscription's inbox, in its subscriber
 

@@ -39,7 +39,9 @@ runner ── POST {subscriber}/v1/deliveries  ─────────▶   
 - **Subscribing** is declared in the subscriber's code and requested at start; asking again
   changes nothing. A new subscription takes the **initial copy** — the current state, page by
   page — then **activates**, and delivery starts from the moment it was registered. Rebuilding
-  a copy is unsubscribing and subscribing again.
+  a copy is unsubscribing and subscribing again. A subscription that only **reacts** — that
+  keeps no copy — declares `initialCopy: false`: it activates without reading the current
+  state, and receives what happens from the moment it was registered.
 - **The version rule**: a handler stores what arrives only when its `subjectVersion` is greater
   than the one it holds. That is what makes the initial copy, repeats and late arrivals all end
   on the latest state.
@@ -389,6 +391,33 @@ as events, with `origin.kind` set to `initial-copy`.
 
 An application can publish and subscribe at once: give `createEventExchange` both `publisher`
 and `subscriber`, with the audiences and the callers of both.
+
+#### Reacting, without a copy
+
+A subscription serves to keep a copy of the publisher's data — a projection — or to react, doing
+something of your own when something happens there, or both. One that only reacts needs no
+initial copy: a state that was already there when it subscribed is not a fact it was there to
+react to. Declare it with `initialCopy: false` next to `publisher` and `eventTypes`; left out,
+it is `true`:
+
+- it is registered and activated at once, without reading the current state: its handlers never
+  receive a state with `origin.kind` set to `initial-copy`, and they receive every event
+  recorded from the moment the publisher registered it, also those recorded before it was
+  activated;
+- it decides how a subscription **starts**. A subscription already active stays as it is when a
+  later deploy changes `initialCopy`: to take a copy for it, unsubscribe it and let it subscribe
+  again. A restart that finds it still in initial copy follows what is declared then;
+- when the publisher has a subscription the subscriber has lost — its database was reset — one
+  that keeps a copy unsubscribes and subscribes again to rebuild it, and one that only reacts
+  takes that subscription back as its own, so what the publisher still had pending for it is
+  delivered and nothing is skipped.
+
+A reaction tolerates a repeat in its effect, not by a version: before acting, its entry point
+checks whether that fact already produced it — by the event's `origin.source` and `origin.id`,
+recorded in the same transaction as the effect, or by a key of its own domain. It also decides
+what it does with a fact that arrives late, comparing `origin.time` with its clock. A
+subscription that both projects and reacts keeps the default, and its handler feeds the
+reaction only with states whose `origin.kind` is `event`.
 
 ### Routes and start
 
