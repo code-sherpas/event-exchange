@@ -116,8 +116,8 @@ both.
 publisher — the publisher's was deleted, by hand or by unsubscribing there. Storing the new one
 replaces the old one with its inbox, in both columns, as it did before `initialCopy` existed:
 for a copy, the new initial copy and the version rule repair what is lost; for a reaction, what
-that inbox held unprocessed is not reacted to. In both, what it held is reported before it is
-gone, as «Replacing or unsubscribing a subscription with its inbox» says.
+that inbox held unprocessed is not reacted to. In both, once it is gone, what it held is
+reported, as «Replacing or unsubscribing a subscription with its inbox» says.
 
 Also refused at start, as a configuration error: an `initialCopy` that is neither `true` nor
 `false`.
@@ -133,10 +133,12 @@ that lost the lease never replaces what the one that holds it is already receivi
 
 Decided by David on 2026-12-09: report, then discard. A subscription that is replaced — another
 one for its publisher is stored in its place, at start — or unsubscribed takes its inbox with it.
-What that inbox had received and not processed is reported once to the application's
-`FailureReporter`, as `unprocessed-events-discarded`, with how many events and which: each one's
-publisher, type, id, subject and position, in order of position, never its data. Then it is
-gone. Those events are neither processed first nor kept, and the replacement is not refused.
+What that inbox had received and not processed is deleted with it and, once that deletion has
+committed, reported once to the application's `FailureReporter`, as
+`unprocessed-events-discarded`, with how many events and which: each one's publisher, type, id,
+subject and position, in order of position, never its data. Those events are neither processed
+first nor kept, and the replacement is not refused. Every event of the inbox is named in the one
+report, however many there are.
 
 | Its inbox ↓ / what happens →        | Replaced by another subscription for its publisher                                                     | Unsubscribed (from the command line, or `unsubscribe`)                                                                                                       |
 | ----------------------------------- | ------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -146,16 +148,22 @@ gone. Those events are neither processed first nor kept, and the replacement is 
 | Its database fails                  | Nothing replaced, nothing reported; retried at the next pass, as «Who classifies a failure» says       | Nothing deleted here, nothing reported; refused with the reason, exit 1. The publisher's side is already gone: running it again deletes it here, and reports |
 | The publisher does not answer       | Nothing replaced, nothing reported: subscribing is retried                                             | Nothing deleted, nothing reported; refused with the reason, exit 1                                                                                           |
 
-**It opens no alert.** An alert is for a flow that needs a person and resolves itself when its
-condition clears; here nothing is left stuck: the subscription that replaced it, or none, goes on
-as the tables above say. The report is the only trace of what was lost: a reaction whose effect
-must still happen is repaired by hand, from the events it names, in the application's own
-domain.
+**It opens no alert.** An alert resolves itself when its condition clears, and here there is no
+condition that could clear: the subscription that replaced it, or none, goes on as the tables
+above say, and nothing the library holds stays wrong. The report is the only trace of what was
+lost. A reaction whose effect must still happen is repaired by hand, in the application's own
+domain, from the events it names. Their data is no longer in the subscriber; the publisher keeps
+an event in its log until every subscription of its type has accepted it and it is 7 days old,
+so for at most about that long it can still be read there.
 
 **Invariants.** What is reported is exactly what was deleted: reading the inbox and deleting it
 happen in one transaction that holds the subscription's row, as receiving does, so nothing
 arrives in between, and an event being processed at that moment is waited for and, once
-processed, not reported. The report is made only after that transaction commits.
+processed, not reported. The report is made only after that transaction commits. Under an
+isolation level above read committed, that wait ends instead in a write conflict, which the
+caller retries. If the deletion commits and its answer is lost — the connection drops at that
+moment — the events are gone and nothing reports them; running `unsubscribe` again finds nothing
+to delete, and reports nothing.
 
 ## A subscription's inbox, in its subscriber
 
