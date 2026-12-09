@@ -50,7 +50,21 @@ export class People {
     return { type: PERSON_DELETED, subject: id, subjectVersion: version, data: { id, version } };
   }
 
+  /** When set, the dump cannot read the current state. */
+  readFails = false;
+
+  /**
+   * Puts an aggregate in the publisher's data as it should never be — no id, no positive
+   * version, or data its schema refuses — so the dump reads it as it is.
+   */
+  corrupt(stored: { readonly person: unknown; readonly version: number }): void {
+    const person = stored.person as Person;
+    this.byId.set(person.id, { person, version: stored.version });
+  }
+
   readonly dump: DumpReader = ({ cursor, limit }) => {
+    if (this.readFails)
+      return errAsync({ kind: 'dump-read-failure', cause: new Error('the database is down') });
     const all = [...this.byId.values()].sort((a, b) => a.person.id.localeCompare(b.person.id));
     const after = cursor === null ? all : all.filter(({ person }) => person.id > cursor);
     const page = after.slice(0, limit);

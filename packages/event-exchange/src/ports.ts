@@ -66,6 +66,22 @@ export interface CallerIdentifier {
 // ---------------------------------------------------------------- failure reporting
 
 /**
+ * What is wrong with an item the publisher's own dump read, named without its content: the
+ * aggregate's data never leaves in a report, only which aggregate and which rule it broke.
+ */
+export type InvalidDumpItem =
+  /** The item has no subject, so not even the aggregate can be named. */
+  | { readonly kind: 'no-subject' }
+  /** The aggregate's version is not a positive whole number. */
+  | { readonly kind: 'no-positive-version'; readonly subject: string }
+  /** Its data does not satisfy the schema of its type. */
+  | {
+      readonly kind: 'does-not-satisfy-schema';
+      readonly subject: string;
+      readonly subjectVersion: number;
+    };
+
+/**
  * The failures the library reports to the application's error tracking. Each is one
  * that nobody recovers from without a person, or one that has lasted long enough to
  * need one. A retry that recovers is never reported.
@@ -122,6 +138,19 @@ export type ReportedFailure =
       readonly subscriptionId: string;
       readonly subscriber: string;
       readonly types: readonly string[];
+    }
+  | {
+      /**
+       * An item of the publisher's own dump is not valid, so the subscriber's initial copy
+       * cannot go past it until the publisher fixes the aggregate or its dump. Reported by
+       * the publisher once for each request of a page that fails on it.
+       */
+      readonly kind: 'invalid-dump-item';
+      readonly subscriptionId: string;
+      readonly subscriber: string;
+      /** The type the subscriber asked for, with the major version it asked for: `user.changed.v1`. */
+      readonly type: string;
+      readonly item: InvalidDumpItem;
     }
   | {
       readonly kind: 'credentials-rejected';

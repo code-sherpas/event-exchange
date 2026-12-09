@@ -346,6 +346,38 @@ describe('taking a subscriber off the allow list (David, 2026-12-09)', () => {
   });
 });
 
+describe('an item of the dump that is not valid (David, 2026-12-09)', () => {
+  it('is reported by the publisher at once, and the copy waits for it to be fixed', async () => {
+    const publisher = await people({ [SCHOOL]: ALL });
+    // A defect in the publisher's own data: an aggregate with no positive version.
+    await publisher.db.pool.query(
+      `insert into person (id, name, version) values ('ana', 'Ana', 0)`,
+    );
+    const school = await copier(publisher);
+    await settle(school, publisher);
+    expect(await school.copy()).toEqual([]);
+    const id = (
+      await publisher.db.pool.query('select id from event_exchange.publisher_subscription')
+    ).rows[0].id;
+    expect(publisher.reporter.reported).toEqual([
+      {
+        kind: 'invalid-dump-item',
+        subscriptionId: id,
+        subscriber: SCHOOL,
+        type: 'person.changed.v1',
+        item: { kind: 'no-positive-version', subject: 'ana' },
+      },
+    ]);
+    expect(school.reporter.reported).toEqual([]);
+
+    await publisher.db.pool.query(`update person set version = 1 where id = 'ana'`);
+    clock.advance(60 * 60 * 1000);
+    await settle(school, publisher);
+    expect(await school.copy()).toEqual([{ id: 'ana', name: 'Ana', version: 1 }]);
+    expect(publisher.reporter.kinds()).toEqual(['invalid-dump-item']);
+  });
+});
+
 describe('two instances of one publisher', () => {
   it('never deliver at the same time', async () => {
     const first = await people();

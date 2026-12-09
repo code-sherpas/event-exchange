@@ -39,6 +39,34 @@ pending for it.
 its own; nothing after it is ever skipped; `acceptedUpTo` never moves past an event that was not
 sent; one subscription per subscriber.
 
+### When an item of the dump is not valid
+
+Decided by David on 2026-12-09: the publisher reports an item of its own dump that is not valid
+— no subject, a version that is not a positive whole number, or data that does not satisfy the
+schema of its type — as soon as a subscriber asks for the page that holds it, instead of learning
+of it 24 hours later through `initial-copy-stuck`. The defect is the publisher's, its data or its
+`dump`, and only it can fix it.
+
+| State ↓      | Ask for a page with an item that is not valid                                                                                                                                                                                                                                    | Ask for it again, the item still not valid | Ask for it again, the item fixed     |
+| ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------ | ------------------------------------ |
+| Initial copy | Refused (500 `invalid-dump-item`, with the schema's issues for the subscriber); reported, once for the page however many items in it are not valid (`invalid-dump-item`: the subscription, the subscriber, the type with its version, the aggregate's id and version); no change | Refused; reported again                    | The page is served; nothing reported |
+| Active       | Refused: not in initial copy; nothing read, nothing reported                                                                                                                                                                                                                     | The same                                   | The same                             |
+| Stopped      | Refused: not in initial copy; nothing read, nothing reported                                                                                                                                                                                                                     | The same                                   | The same                             |
+
+**What the report carries.** The aggregate is named — its id, and its version when the item has
+a positive one — and which rule it broke; never its data, nor the schema's messages, which some
+validators write with the value they refused. An item with no subject is reported as such.
+
+**A repeat is reported again**, because the publisher answers each request without keeping
+anything about the ones before: remembering what it already reported would need state shared by
+every instance and kept across restarts, and it would hide that the defect is still there. The
+subscriber takes the 500 for a transient failure and asks again waiting 1 s doubling up to 1 h,
+so the reports slow to one an hour, and stop with the first request after the item is fixed.
+
+**For the subscriber nothing changes**: it is refused, retries without end, reports nothing of
+its own and copies nothing from that type until the page is served; the 24-hour
+`initial-copy-stuck` still follows if nobody fixes it.
+
 ### When the subscriber is taken off the allow list
 
 Decided by David on 2026-12-09: taking an application off the publisher's list, or taking
@@ -149,7 +177,7 @@ processing an event and deleting it from the inbox commit together; nothing is e
   authorized (403), not in initial copy (409), a type outside the subscription (400), an invalid
   request — no type, a limit outside 1 to 500 (400); the publisher's read failing (503); an item
   that is not valid — no subject, no positive version, or data that does not satisfy its schema
-  (500).
+  (500), which the publisher reports each time, as «When an item of the dump is not valid» says.
 - **Activate**: active; no change when already active; refused when stopped (409), not found
   (404), not yours (403) or no longer authorized (403).
 - **Deliver**: accepted up to N; refused (permanent); no answer or server error (transient);

@@ -608,7 +608,8 @@ out of range), 400 `type-not-in-subscription`, 404 `subscription-not-found`, 403
 has) and 409 `not-in-initial-copy` (it is already active or stopped). 503 `dump-read-failure`
 when the publisher's `dump` fails, and 500 `invalid-dump-item` when an item it read has an
 empty subject, a version that is not a positive integer, or data that does not
-satisfy the type's schema.
+satisfy the type's schema. The publisher reports that item at once (`invalid-dump-item`): the
+defect is in its own data or its own `dump`, and the subscriber's initial copy cannot go past it.
 
 **Activate** — on the publisher, `POST /v1/subscriptions/{id}/activate`, no body, once the
 initial copy is taken. Answers 200 `{ "state": "active" }`, also when it was already active.
@@ -679,11 +680,13 @@ again at the next start, so unsubscribing and restarting rebuilds the copy.
 The library reports to your `FailureReporter` what needs a person: a queue that stopped (in the
 application where it stopped), a subscriber taken off the allow list (delivery to it stops until
 it is back on the list and someone resumes it), a queue failing for an hour, a subscription in
-initial copy for 24 hours, a subscription refused at start, credentials refused, a runner
-whose database has been down for an hour, and a request `nodeListener` could not answer
-because of a defect — the handler throwing or rejecting, or a `Request` it could not build —
-(`request-failed`, a 500, with the method, the path and what was thrown, never the body). A retry that
-recovers is never reported, nor a request refused for the caller's own mistake.
+initial copy for 24 hours, an item of the publisher's own dump that is not valid (each time a
+subscriber asks for the page that holds it, naming the aggregate and never its data), a
+subscription refused at start, credentials refused, a runner whose database has been down for an
+hour, and a request `nodeListener` could not answer because of a defect — the handler throwing or
+rejecting, or a `Request` it could not build — (`request-failed`, a 500, with the method, the path
+and what was thrown, never the body). A retry that recovers is never reported, nor a request
+refused for the caller's own mistake.
 
 An application taken off the list for good must also be unsubscribed (`unsubscribe <id>`):
 until then, the log keeps every event its subscription has not accepted.

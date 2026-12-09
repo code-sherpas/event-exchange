@@ -8,6 +8,7 @@ import type {
   EventToAppend,
   FailureReporter,
   IdGenerator,
+  InvalidDumpItem,
   LeaseGuard,
   PublisherStore,
   StoreFailure,
@@ -115,7 +116,14 @@ export type DumpRefusal =
 
 export type DumpFailure =
   | DumpReadFailure
-  | { readonly kind: 'invalid-dump-item'; readonly type: string; readonly problem: string };
+  | {
+      readonly kind: 'invalid-dump-item';
+      readonly type: string;
+      /** Which aggregate and which rule, without its content: what the publisher reports. */
+      readonly item: InvalidDumpItem;
+      /** What the subscriber is told, with the schema's issues. */
+      readonly problem: string;
+    };
 
 export type ActivateRefusal =
   | OwnSubscriptionRefusal
@@ -393,11 +401,17 @@ function buildPublisher<Transaction>(config: PublisherConfig<Transaction>): Publ
     item: DumpItem,
   ): ResultAsync<DumpItem, DumpFailure> {
     if (typeof item.subject !== 'string' || item.subject === '')
-      return errAsync({ kind: 'invalid-dump-item', type: declared.type, problem: 'empty subject' });
+      return errAsync({
+        kind: 'invalid-dump-item',
+        type: declared.type,
+        item: { kind: 'no-subject' },
+        problem: 'empty subject',
+      });
     if (!Number.isSafeInteger(item.subjectVersion) || item.subjectVersion < 1)
       return errAsync({
         kind: 'invalid-dump-item',
         type: declared.type,
+        item: { kind: 'no-positive-version', subject: item.subject },
         problem: `subject ${item.subject} has no positive version`,
       });
     return validateAgainstSchema(declared.type, declared.schema, item.data)
@@ -405,8 +419,40 @@ function buildPublisher<Transaction>(config: PublisherConfig<Transaction>): Publ
       .mapErr((violation) => ({
         kind: 'invalid-dump-item' as const,
         type: declared.type,
+        item: {
+          kind: 'does-not-satisfy-schema' as const,
+          subject: item.subject,
+          subjectVersion: item.subjectVersion,
+        },
         problem: `subject ${item.subject}: ${violation.issues.join('; ')}`,
       }));
+  }
+
+  /**
+   * The defect is the publisher's own — its data or its dump — and only it can fix it, so it
+   * reports at once rather than learn of it when the initial copy has been stuck for 24 hours.
+   * The subscriber still gets the failure, and asks again until the item is fixed.
+   */
+  function reportInvalidDumpItem(
+    subscription: PublisherSubscription,
+  ): (failure: StoreFailure | DumpFailure) => ResultAsync<never, StoreFailure | DumpFailure> {
+    return function reportIfInvalidItem(failure) {
+      switch (failure.kind) {
+        case 'invalid-dump-item':
+          reporter.report({
+            kind: 'invalid-dump-item',
+            subscriptionId: subscription.id,
+            subscriber: subscription.subscriber,
+            type: failure.type,
+            item: failure.item,
+          });
+          break;
+        case 'store-failure':
+        case 'dump-read-failure':
+          break;
+      }
+      return errAsync(failure);
+    };
   }
 
   function dumpPage(
@@ -444,7 +490,8 @@ function buildPublisher<Transaction>(config: PublisherConfig<Transaction>): Publ
             ResultAsync.combine(page.items.map((item) => validateDumpItem(declared, item))).map(
               (items) => ok<DumpPage, DumpRefusal>({ items, nextCursor: page.nextCursor }),
             ),
-          );
+          )
+          .orElse(reportInvalidDumpItem(subscription));
       },
     );
   }
