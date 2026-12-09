@@ -1,9 +1,12 @@
 import { createServer, type Server } from 'node:http';
 import { connect } from 'node:net';
 import type { AddressInfo } from 'node:net';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { toNodeListener } from './node.js';
 import { PUBLISHER, createWorld } from '../__tests__/world.js';
+import { createEventExchange } from '../exchange.js';
+import type { CallerIdentifier, FailureReporter } from '../ports.js';
+import { MemoryLeaseStore, RecordingReporter, testCredentials } from '../testing/index.js';
 import type { RequestHandler } from './server.js';
 
 /*
@@ -15,6 +18,7 @@ import type { RequestHandler } from './server.js';
 const servers: Server[] = [];
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   await Promise.all(servers.splice(0).map(closeServer));
 });
 
@@ -85,6 +89,11 @@ function subscriberListener() {
   return createWorld().subscriber.nodeListener;
 }
 
+/** The body of every 500: a fixed code and reason, whatever failed. */
+const INTERNAL_ERROR = {
+  error: { code: 'internal-error', message: 'the request could not be answered' },
+};
+
 describe('a request the listener cannot read as one', () => {
   it.each([
     [
@@ -107,8 +116,9 @@ describe('a request the listener cannot read as one', () => {
       request('GET http://[/ HTTP/1.1'),
       'the request target is not a valid URL',
     ],
-  ])('refuses %s with 400, and the server keeps serving', async (_situation, raw, reason) => {
-    const port = await serve(subscriberListener());
+  ])('refuses %s with 400, unreported, and keeps serving', async (_situation, raw, reason) => {
+    const world = createWorld();
+    const port = await serve(world.subscriber.nodeListener);
 
     const refused = await sendRaw(port, raw);
     expect(refused.status).toBe(400);
@@ -119,12 +129,14 @@ describe('a request the listener cannot read as one', () => {
     const next = await sendRaw(port, UNKNOWN_ROUTE);
     expect(next.status).toBe(404);
     expect(JSON.parse(next.body)).toMatchObject({ error: { code: 'unknown-route' } });
+    expect(world.subscriberReporter.reported).toEqual([]);
   });
 
   it.each(['TRACE'])(
-    'refuses the method %s, which a Request cannot carry, with 405, and keeps serving',
+    'refuses the method %s, which a Request cannot carry, with 405, unreported, and keeps serving',
     async (method) => {
-      const port = await serve(subscriberListener());
+      const world = createWorld();
+      const port = await serve(world.subscriber.nodeListener);
 
       const refused = await sendRaw(
         port,
@@ -136,6 +148,7 @@ describe('a request the listener cannot read as one', () => {
       });
 
       expect((await sendRaw(port, UNKNOWN_ROUTE)).status).toBe(404);
+      expect(world.subscriberReporter.reported).toEqual([]);
     },
   );
 
@@ -189,32 +202,200 @@ describe('a caller that goes away mid-request', () => {
 });
 
 describe('a handler that fails instead of answering', () => {
+  const thrown = new Error('the handler threw before answering, at db.internal:5432');
+  const rejected = new Error('the handler rejected with secret internals');
+  const noText: unknown = Object.create(null);
+  const unreadable = new Error('the body could not be read');
   const throwing: RequestHandler = () => {
-    throw new Error('the handler threw before answering');
+    throw thrown;
   };
-  const rejecting: RequestHandler = () => Promise.reject(new Error('the handler rejected'));
-  const rejectingWithNoText: RequestHandler = () => Promise.reject(Object.create(null));
+  const rejecting: RequestHandler = () => Promise.reject(rejected);
+  const rejectingWithNoText: RequestHandler = () => Promise.reject(noText);
   const brokenBody: RequestHandler = () =>
     Promise.resolve(
       new Response(
         new ReadableStream({
           start(controller) {
-            controller.error(new Error('the body could not be read'));
+            controller.error(unreadable);
           },
         }),
       ),
     );
 
   it.each([
-    ['throws', throwing],
-    ['rejects', rejecting],
-    ['rejects with something that cannot be turned into text', rejectingWithNoText],
-    ['answers with a body that cannot be read', brokenBody],
-  ])('answers 500 when it %s, and keeps serving', async (_situation, handler) => {
-    const port = await serve(toNodeListener(handler));
+    ['throws', throwing, thrown],
+    ['rejects', rejecting, rejected],
+    ['rejects with something that cannot be turned into text', rejectingWithNoText, noText],
+    ['answers with a body that cannot be read', brokenBody, unreadable],
+  ])(
+    'answers a fixed 500 when it %s, reports it once, and keeps serving',
+    async (_situation, handler, cause) => {
+      const reporter = new RecordingReporter();
+      const port = await serve(toNodeListener(handler, reporter));
+
+      const answer = await sendRaw(port, request('GET /event-exchange/nowhere?cursor=7 HTTP/1.1'));
+      expect(answer.status).toBe(500);
+      expect(JSON.parse(answer.body)).toEqual(INTERNAL_ERROR);
+      expect(reporter.reported).toEqual([
+        {
+          kind: 'request-failed',
+          reason: 'handler-failed',
+          method: 'GET',
+          path: '/event-exchange/nowhere',
+          headersSent: false,
+          cause,
+        },
+      ]);
+
+      expect((await sendRaw(port, UNKNOWN_ROUTE)).status).toBe(500);
+      expect(reporter.kinds()).toEqual(['request-failed', 'request-failed']);
+    },
+  );
+
+  it('never sends what the error says to the caller', async () => {
+    const port = await serve(toNodeListener(throwing, new RecordingReporter()));
     const answer = await sendRaw(port, UNKNOWN_ROUTE);
+    expect(answer.body).not.toContain('db.internal');
+  });
+
+  it('closes the connection when the headers had already gone, and reports that they had', async () => {
+    const reporter = new RecordingReporter();
+    const listener = toNodeListener(throwing, reporter);
+    const port = await serve(function headersAlreadySent(request, response) {
+      response.flushHeaders();
+      listener(request, response);
+    });
+
+    await sendRaw(port, UNKNOWN_ROUTE);
+    expect(reporter.reported).toEqual([
+      expect.objectContaining({ kind: 'request-failed', headersSent: true, cause: thrown }),
+    ]);
+    expect((await sendRaw(port, UNKNOWN_ROUTE)).status).toBe(200);
+  });
+
+  it('reports a Request that cannot be built from what Node accepted, never its headers', async () => {
+    const reporter = new RecordingReporter();
+    const listener = toNodeListener(() => Promise.resolve(new Response(null)), reporter);
+    const port = await serve(function headerAFetchRequestRefuses(request, response) {
+      request.headers['bad header name'] = 'personal@example.test';
+      listener(request, response);
+    });
+
+    const answer = await sendRaw(
+      port,
+      request('POST /event-exchange/v1/deliveries HTTP/1.1', [
+        'Host: school.test',
+        'Content-Length: 0',
+      ]),
+    );
     expect(answer.status).toBe(500);
-    expect(JSON.parse(answer.body)).toMatchObject({ error: { code: 'internal-error' } });
+    expect(JSON.parse(answer.body)).toEqual(INTERNAL_ERROR);
+    expect(reporter.reported).toEqual([
+      {
+        kind: 'request-failed',
+        reason: 'request-not-built',
+        method: 'POST',
+        path: '/event-exchange/v1/deliveries',
+        headersSent: false,
+        cause: expect.any(Error),
+      },
+    ]);
+    expect(JSON.stringify(reporter.reported)).not.toContain('personal@example.test');
+  });
+});
+
+describe('a reporter that fails', () => {
+  function throwingReporter(): FailureReporter {
+    return {
+      report() {
+        throw new Error('error tracking is down');
+      },
+    };
+  }
+  function rejectingReporter(): FailureReporter {
+    return {
+      report: async function reportAndReject() {
+        throw new Error('error tracking rejected');
+      },
+    };
+  }
+
+  it.each([
+    ['throws', throwingReporter()],
+    ['returns a promise that rejects', rejectingReporter()],
+  ])(
+    'when it %s, the 500 is still answered, the failure goes to standard error, and the process keeps serving',
+    async (_situation, reporter) => {
+      const standardError = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      const handler: RequestHandler = () => Promise.reject(new Error('the handler rejected'));
+      const port = await serve(toNodeListener(handler, reporter));
+
+      const answer = await sendRaw(port, UNKNOWN_ROUTE);
+      expect(answer.status).toBe(500);
+      expect(JSON.parse(answer.body)).toEqual(INTERNAL_ERROR);
+      await vi.waitFor(() =>
+        expect(standardError).toHaveBeenCalledWith(
+          'event-exchange: the failure reporter failed on',
+          expect.objectContaining({ kind: 'request-failed' }),
+          expect.any(Error),
+        ),
+      );
+      expect((await sendRaw(port, UNKNOWN_ROUTE)).status).toBe(500);
+    },
+  );
+
+  it('without a reporter, called on its own, the failure goes to standard error', async () => {
+    const standardError = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const port = await serve(
+      toNodeListener(() => Promise.reject(new Error('the handler rejected'))),
+    );
+
     expect((await sendRaw(port, UNKNOWN_ROUTE)).status).toBe(500);
+    expect(standardError).toHaveBeenCalledOnce();
+    expect(standardError).toHaveBeenCalledWith(
+      'event-exchange:',
+      expect.objectContaining({ kind: 'request-failed', reason: 'handler-failed' }),
+    );
+  });
+});
+
+describe("createEventExchange's nodeListener", () => {
+  it("reports its 500s to the application's reporter, with nothing else to pass", async () => {
+    const reporter = new RecordingReporter();
+    const broken = new Error('the verifier threw instead of answering');
+    const throwingIdentifier: CallerIdentifier = {
+      identify() {
+        throw broken;
+      },
+    };
+    const exchange = createEventExchange({
+      application: 'school-web-application',
+      basePath: '/event-exchange',
+      callerIdentifier: throwingIdentifier,
+      credentials: testCredentials('school-web-application'),
+      reporter,
+      leases: new MemoryLeaseStore(),
+    })._unsafeUnwrap();
+    const port = await serve(exchange.nodeListener);
+
+    const answer = await sendRaw(
+      port,
+      request('POST /event-exchange/v1/deliveries HTTP/1.1', [
+        'Host: school.test',
+        'Content-Length: 0',
+      ]),
+    );
+    expect(answer.status).toBe(500);
+    expect(JSON.parse(answer.body)).toEqual(INTERNAL_ERROR);
+    expect(reporter.reported).toEqual([
+      {
+        kind: 'request-failed',
+        reason: 'handler-failed',
+        method: 'POST',
+        path: '/event-exchange/v1/deliveries',
+        headersSent: false,
+        cause: broken,
+      },
+    ]);
   });
 });

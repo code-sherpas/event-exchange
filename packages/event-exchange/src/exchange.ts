@@ -71,7 +71,10 @@ export interface EventExchange<Transaction> {
   readonly subscriber: Subscriber | undefined;
   /** Every route of the library, for a route handler that receives `Request`s (Next.js). */
   readonly handleRequest: RequestHandler;
-  /** The same, for Node's `http` and Express. */
+  /**
+   * The same, for Node's `http` and Express. A request it answers with a 500 is reported to
+   * `reporter` as `request-failed`.
+   */
   readonly nodeListener: ReturnType<typeof toNodeListener>;
   /**
    * Starts the runners. Refuses while a type no longer published still has subscribers,
@@ -201,7 +204,7 @@ export function createEventExchange<Transaction>(
     publisher,
     subscriber,
     handleRequest,
-    nodeListener: toNodeListener(handleRequest),
+    nodeListener: toNodeListener(handleRequest, config.reporter),
     start() {
       const checked: ResultAsync<void, RetiredTypeStillSubscribed | StoreFailure> =
         publisher === undefined ? okAsync(undefined) : publisher.checkNoRetiredTypeIsSubscribed();

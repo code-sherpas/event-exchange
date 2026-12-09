@@ -133,6 +133,25 @@ export type ReportedFailure =
       readonly role: 'publisher' | 'subscriber';
       readonly failingSince: Date;
       readonly lastError: string;
+    }
+  | {
+      /**
+       * A request reached `nodeListener` and was answered with a 500 — or its connection
+       * closed, when the headers had already gone — because of a defect, not because of
+       * anything the caller sent: the `Request` could not be built from what Node accepted
+       * (`request-not-built`), or the handler threw or rejected instead of answering, or its
+       * answer could not be written (`handler-failed`). Reported once per request. It carries
+       * where the request was going and why it failed, never its body nor its headers.
+       */
+      readonly kind: 'request-failed';
+      readonly reason: 'request-not-built' | 'handler-failed';
+      readonly method: string;
+      /** The path the request named, without its query string. */
+      readonly path: string;
+      /** Whether the answer's headers had already gone, so the connection was closed instead. */
+      readonly headersSent: boolean;
+      /** What was thrown or rejected, as it was: usually an `Error`, with its stack. */
+      readonly cause: unknown;
     };
 
 export interface FailureReporter {
