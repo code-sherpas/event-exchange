@@ -142,7 +142,8 @@ const buildRequest = Result.fromThrowable(
  *
  * - `nothing-left`: the handler read it all, or there was none; the connection is kept as Node
  *   keeps it.
- * - `discarded`: it was read to its end and dropped, so the caller — which, like `fetch`, sends
+ * - `discarded`: the handler answered before reading it to its end; the rest was read to its end
+ *   and dropped — nothing is kept — so the caller — which, like `fetch`, sends
  *   the whole body before it reads the answer — receives the answer whole; it goes with
  *   `Connection: close`.
  * - `too-large`: the body is larger than the listener lets arrive. The answer goes at once with
@@ -156,6 +157,14 @@ type RestOfBody =
   | { readonly kind: 'too-large' }
   | { readonly kind: 'caller-gone' };
 
+/** Whether the request has a body: it says so with `Transfer-Encoding` or a `Content-Length` above 0. */
+function carriesBody(request: NodeRequest, method: string): boolean {
+  if (method === 'GET' || method === 'HEAD') return false;
+  if (request.headers['transfer-encoding'] !== undefined) return true;
+  const declared = declaredLength(request);
+  return declared !== undefined && declared > 0;
+}
+
 /** `Content-Length`, when the caller sent one that is a number. */
 function declaredLength(request: NodeRequest): number | undefined {
   const header = request.headers['content-length'];
@@ -165,11 +174,9 @@ function declaredLength(request: NodeRequest): number | undefined {
 
 async function readAndDrop(body: NodeBody, maxBytes: number): Promise<RestOfBody> {
   let total = body.read.bytes;
-  let dropped = 0;
   for (;;) {
     const chunk = await body.source.read();
-    if (chunk.done) return dropped === 0 ? { kind: 'nothing-left' } : { kind: 'discarded' };
-    dropped += chunk.value.byteLength;
+    if (chunk.done) return { kind: 'discarded' };
     total += chunk.value.byteLength;
     if (total > maxBytes) return { kind: 'too-large' };
   }
@@ -369,7 +376,7 @@ export function createNodeListener(
       return;
     }
     const target = url.value;
-    const body = method === 'GET' || method === 'HEAD' ? undefined : bodyOf(request);
+    const body = carriesBody(request, method) ? bodyOf(request) : undefined;
     void buildRequest(target, request, method, body)
       .asyncAndThen(callHandler)
       .andThen((webResponse) => writeAnswer(request, response, body, maxBodyBytes, webResponse))
