@@ -1,0 +1,295 @@
+import { describe, expect, it } from 'vitest';
+import { errAsync } from 'neverthrow';
+import { toEnvelope, type LoggedEvent } from './events.js';
+import { describeError, summarizeError } from './foreign-errors.js';
+import type { StoreFailure } from './ports.js';
+import { createRunner } from './runner.js';
+import { LONG_FAILURE_MS, PERMANENT_WAITS_MS } from './subscriptions.js';
+import { ManualClock, MemoryLeaseStore, RecordingReporter } from './testing/index.js';
+import { PERSON_CHANGED, PUBLISHER, createWorld, type World } from './__tests__/world.js';
+
+/*
+ * An error the library did not make — what the storage threw, what an application's handler
+ * threw — can quote a value, and the value can be personal data. What the library keeps as a
+ * last error, shows in `status` and reports carries its class and its code, never its text;
+ * the error itself goes to the application's reporter only, as the report's origin. The cells
+ * «What an error the library did not make leaves» of docs/state-model.md; against a real
+ * Postgres, tests/e2e/foreign-error-text.test.ts.
+ */
+
+/** A person's email, the value an error quotes. */
+const EMAIL = 'ana.secret@example.com';
+
+/** What Postgres's client throws: its class, its SQLSTATE, and a message and a detail that quote the value. */
+class DatabaseError extends Error {
+  readonly code = '23505';
+  readonly detail = `Key (email)=(${EMAIL}) already exists.`;
+  constructor() {
+    super(`duplicate key value violates unique constraint "person_email_key": ${EMAIL}`);
+    this.name = 'error';
+  }
+}
+
+describe('what is kept of an error the library did not make', () => {
+  class PrismaClientKnownRequestError extends Error {
+    readonly code = 'P2002';
+  }
+  class WithAValueForCode extends Error {
+    readonly code = EMAIL;
+  }
+  class WithANumberForCode extends Error {
+    readonly code = 404;
+  }
+
+  it.each([
+    ['a Postgres error', new DatabaseError(), { className: 'DatabaseError', code: '23505' }],
+    [
+      'an ORM error',
+      new PrismaClientKnownRequestError(EMAIL),
+      { className: 'PrismaClientKnownRequestError', code: 'P2002' },
+    ],
+    ['an error without a code', new TypeError(EMAIL), { className: 'TypeError' }],
+    [
+      'an error whose code is not one',
+      new WithAValueForCode(EMAIL),
+      { className: 'WithAValueForCode' },
+    ],
+    [
+      'an error whose code is a number',
+      new WithANumberForCode(),
+      { className: 'WithANumberForCode', code: '404' },
+    ],
+    ['a string', EMAIL, { className: 'string' }],
+    ['nothing', undefined, { className: 'undefined' }],
+    ['null', null, { className: 'null' }],
+    ['an object without a prototype', Object.create(null) as unknown, { className: 'Object' }],
+    [
+      'a plain object quoting the value',
+      { message: EMAIL, code: '23505' },
+      { className: 'Object', code: '23505' },
+    ],
+  ])('of %s is its class and its code, never what it says', (_what, error, summary) => {
+    expect(summarizeError(error)).toEqual(summary);
+    expect(describeError(error)).not.toContain(EMAIL);
+  });
+
+  it('reads as the class and the code', () => {
+    expect(describeError(new DatabaseError())).toBe('DatabaseError, code 23505');
+    expect(describeError(new TypeError(EMAIL))).toBe('TypeError');
+  });
+});
+
+function own(world: World) {
+  const subscriber = world.subscriber.subscriber;
+  if (subscriber === undefined) throw new Error('no subscriber');
+  return subscriber;
+}
+
+function local(world: World) {
+  const [subscription] = world.subscriberStore.subscriptions.values();
+  if (subscription === undefined) throw new Error('no local subscription');
+  return subscription;
+}
+
+function event(position: number, subject: string): LoggedEvent {
+  return {
+    id: crypto.randomUUID(),
+    source: PUBLISHER,
+    type: PERSON_CHANGED,
+    subject,
+    subjectVersion: position,
+    time: new Date('2026-12-08T10:00:00.000Z'),
+    position,
+    traceparent: '00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01',
+    data: { id: subject, name: EMAIL },
+  };
+}
+
+/** A subscriber with one event of Ana's in its inbox, not yet processed. */
+async function withAnEventInTheInbox(): Promise<World> {
+  const world = createWorld();
+  await world.settle();
+  const delivered = await own(world).receive(PUBLISHER, {
+    subscription: local(world).id,
+    events: [toEnvelope(event(1, 'ana'))],
+  });
+  expect(delivered._unsafeUnwrap().isOk()).toBe(true);
+  return world;
+}
+
+/** What the subscriber's `status` shows, as an operator reads it. */
+async function status(world: World): Promise<string> {
+  const shown = await world.subscriber.commandLine(['status']);
+  expect(shown.exitCode).toBe(0);
+  return shown.output;
+}
+
+async function tick(world: World): Promise<void> {
+  await world.subscriber.runners.subscriber?.tick();
+}
+
+describe('processing, when the handler throws an error that quotes the event', () => {
+  const thrown = new DatabaseError();
+
+  async function stopped(): Promise<World> {
+    const world = await withAnEventInTheInbox();
+    world.copy.failWith = { throws: thrown };
+    await tick(world);
+    for (const wait of PERMANENT_WAITS_MS) {
+      world.clock.advance(wait);
+      await tick(world);
+    }
+    return world;
+  }
+
+  it('keeps its class and code as the last error, and status shows nothing else', async () => {
+    const world = await withAnEventInTheInbox();
+    world.copy.failWith = { throws: thrown };
+    await tick(world);
+
+    expect(local(world).processing).toMatchObject({
+      kind: 'running',
+      health: {
+        kind: 'retrying',
+        lastError: `the handler of ${PERSON_CHANGED} failed unexpectedly: DatabaseError, code 23505`,
+      },
+    });
+    expect(await status(world)).not.toContain(EMAIL);
+  });
+
+  it('reports the stopped queue without it, and hands the error to the reporter apart', async () => {
+    const world = await stopped();
+
+    expect(world.subscriberReporter.reported).toEqual([
+      expect.objectContaining({
+        kind: 'processing-stopped',
+        lastError: `the handler of ${PERSON_CHANGED} failed unexpectedly: DatabaseError, code 23505`,
+      }),
+    ]);
+    expect(JSON.stringify(world.subscriberReporter.reported)).not.toContain(EMAIL);
+    expect(await status(world)).not.toContain(EMAIL);
+    expect(world.subscriberReporter.origins).toEqual([{ error: thrown }]);
+  });
+});
+
+/**
+ * The subscriber's database fails each transaction it runs — the commit, say — with `cause`,
+ * while everything else it does still works.
+ */
+function transactionsFailWith(world: World, cause: unknown): void {
+  const store = world.subscriberStore;
+  Object.assign(store, {
+    transaction: function failingTransaction() {
+      return errAsync<never, StoreFailure>({
+        kind: 'store-failure',
+        operation: 'run a transaction',
+        cause,
+      });
+    },
+  });
+}
+
+describe('processing, when the store fails with an error that quotes a value', () => {
+  it('keeps the operation, the class and the code as the last error, and reports an hour of it without it', async () => {
+    const world = await withAnEventInTheInbox();
+    transactionsFailWith(world, new DatabaseError());
+    await tick(world);
+    const lastError = 'the store failed to run a transaction: DatabaseError, code 23505';
+    expect(local(world).processing).toMatchObject({ health: { lastError } });
+    expect(await status(world)).toContain(`last error: ${lastError}`);
+
+    world.clock.advance(LONG_FAILURE_MS);
+    await tick(world);
+
+    expect(world.subscriberReporter.reported).toEqual([
+      expect.objectContaining({ kind: 'processing-failing-for-an-hour', lastError }),
+    ]);
+    expect(JSON.stringify(world.subscriberReporter.reported)).not.toContain(EMAIL);
+    expect(await status(world)).not.toContain(EMAIL);
+    // It is reported from what was kept, an hour after the error: the report has no origin.
+    expect(world.subscriberReporter.origins).toEqual([undefined]);
+  });
+});
+
+describe('subscribing, when the handler throws on the initial copy with an error that quotes it', () => {
+  it('keeps its class and code as the last error, and reports an hour of it without it, the error apart', async () => {
+    const world = createWorld();
+    await world.savePeople({ id: 'ana', name: EMAIL });
+    const thrown = new DatabaseError();
+    world.copy.failWith = { throws: thrown };
+    await world.pass();
+
+    const lastError = `the handler of ${PERSON_CHANGED} failed unexpectedly: DatabaseError, code 23505`;
+    expect(own(world).subscribingStates().get(PUBLISHER)).toMatchObject({
+      kind: 'pending',
+      lastError,
+    });
+
+    world.clock.advance(LONG_FAILURE_MS);
+    await world.pass();
+    expect(world.subscriberReporter.reported).toEqual([
+      expect.objectContaining({ kind: 'subscribing-failing-for-an-hour', lastError }),
+    ]);
+    expect(JSON.stringify(world.subscriberReporter.reported)).not.toContain(EMAIL);
+    expect(world.subscriberReporter.origins).toEqual([{ error: thrown }]);
+  });
+});
+
+describe('a runner whose store fails with an error that quotes a value', () => {
+  it('reports an hour of it with the operation, the class and the code, the error apart', async () => {
+    const clock = new ManualClock();
+    const reporter = new RecordingReporter();
+    const cause = new DatabaseError();
+    const down: StoreFailure = { kind: 'store-failure', operation: 'list subscriptions', cause };
+    const runner = createRunner({
+      role: 'subscriber',
+      leases: new MemoryLeaseStore(),
+      clock,
+      reporter,
+      steps: [
+        function failingStep() {
+          return errAsync(down);
+        },
+      ],
+    });
+
+    await runner.tick();
+    clock.advance(LONG_FAILURE_MS);
+    await runner.tick();
+
+    expect(reporter.reported).toEqual([
+      expect.objectContaining({
+        kind: 'runner-failing-for-an-hour',
+        lastError: 'the store failed to list subscriptions: DatabaseError, code 23505',
+      }),
+    ]);
+    expect(JSON.stringify(reporter.reported)).not.toContain(EMAIL);
+    expect(reporter.origins).toEqual([{ error: cause }]);
+  });
+});
+
+describe('the command line, when the database fails with an error that quotes a value', () => {
+  it('says which operation failed, with the class and the code, and not the value', async () => {
+    const world = createWorld();
+    await world.settle();
+    world.subscriberStore.outage.start(new DatabaseError());
+
+    const shown = await world.subscriber.commandLine(['status']);
+
+    expect(shown).toEqual({
+      exitCode: 1,
+      output: 'the database failed to list subscriptions: DatabaseError, code 23505',
+    });
+  });
+});
+
+describe('a failure the handler declares', () => {
+  it('is kept and reported with the reason it wrote, which is the application’s to keep free of values', async () => {
+    const world = await withAnEventInTheInbox();
+    world.copy.failWith = { kind: 'permanent', reason: 'the copy of this person cannot be stored' };
+    await tick(world);
+    expect(local(world).processing).toMatchObject({
+      health: { lastError: 'the copy of this person cannot be stored' },
+    });
+  });
+});

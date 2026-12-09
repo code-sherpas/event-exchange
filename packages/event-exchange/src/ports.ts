@@ -1,5 +1,6 @@
 import type { ResultAsync } from 'neverthrow';
 import type { EventEnvelope, LoggedEvent } from './events.js';
+import type { ErrorSummary } from './foreign-errors.js';
 import type { SchemaViolationWhere } from './schema.js';
 import type { PublisherSubscription, SubscriberSubscription } from './subscriptions.js';
 
@@ -19,7 +20,15 @@ export interface IdGenerator {
   uuid(): string;
 }
 
-/** Anything the storage could not do. The library treats it as transient: it retries. */
+/**
+ * Anything the storage could not do. The library treats it as transient: it retries.
+ *
+ * `cause` is what the storage threw, as it was. It can quote a value — what Postgres says
+ * often does — so the library never writes it into a text it keeps, sends or reports: a last
+ * error, `status` and a `ReportedFailure` carry the operation, the class of the error and its
+ * code (`DatabaseError, code 23505`). The error itself reaches the application only where the
+ * failure is returned to its own code, and as the `origin` of a report (see `FailureReporter`).
+ */
 export type StoreFailure = {
   readonly kind: 'store-failure';
   readonly operation: string;
@@ -175,7 +184,9 @@ export type ReportedFailure =
        * anything the caller sent: the `Request` could not be built from what Node accepted
        * (`request-not-built`), or the handler threw or rejected instead of answering, or its
        * answer could not be written (`handler-failed`). Reported once per request. It carries
-       * where the request was going and why it failed, never its body nor its headers.
+       * where the request was going and why it failed, never its body nor its headers, nor the
+       * message of what was thrown: when the handler failed, what it threw is the report's
+       * `origin`.
        */
       readonly kind: 'request-failed';
       readonly reason: 'request-not-built' | 'handler-failed';
@@ -184,8 +195,8 @@ export type ReportedFailure =
       readonly path: string;
       /** Whether the answer's headers had already gone, so the connection was closed instead. */
       readonly headersSent: boolean;
-      /** What was thrown or rejected, as it was: usually an `Error`, with its stack. */
-      readonly cause: unknown;
+      /** The class of what was thrown or rejected, and its code, without its message. */
+      readonly error: ErrorSummary;
     }
   | {
       /**
@@ -233,12 +244,27 @@ export interface DiscardedEvent {
 }
 
 /**
+ * The error a reported failure came from, when it is one the library did not make and has it at
+ * hand: what the storage threw, what an application's handler threw or rejected with, what the
+ * request handler threw. As it was — its message, its stack and whatever else it carries, such
+ * as Postgres's `detail` — so it can quote a value, personal data included. It is for the
+ * application's own diagnosis: the library keeps none of it and sends it nowhere else.
+ */
+export interface FailureOrigin {
+  readonly error: unknown;
+}
+
+/**
  * The application's error tracking. It may be `async`; the library does not wait for it. A
  * reporter that throws, or rejects, stops nothing: the failure, and what it threw, go to
- * standard error instead.
+ * standard error instead — never the `origin`.
+ *
+ * `failure` names what failed without quoting any value: it can go to error tracking as it
+ * is. `origin`, when there is one, is the error the failure came from, as it was: it can
+ * quote values, so it goes only where the application may keep them, or nowhere.
  */
 export interface FailureReporter {
-  report(failure: ReportedFailure): void;
+  report(failure: ReportedFailure, origin?: FailureOrigin): void;
 }
 
 // ---------------------------------------------------------------- storage

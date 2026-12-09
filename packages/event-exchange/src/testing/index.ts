@@ -3,6 +3,7 @@ import type {
   CallerIdentifier,
   Clock,
   CredentialProvider,
+  FailureOrigin,
   FailureReporter,
   ReportedFailure,
 } from '../ports.js';
@@ -30,8 +31,11 @@ export class ManualClock implements Clock {
 /** Keeps what the library reported, so a test can read it. */
 export class RecordingReporter implements FailureReporter {
   readonly reported: ReportedFailure[] = [];
-  report(failure: ReportedFailure): void {
+  /** The origin handed with each report, in the same order: `undefined` when there was none. */
+  readonly origins: (FailureOrigin | undefined)[] = [];
+  report(failure: ReportedFailure, origin?: FailureOrigin): void {
     this.reported.push(failure);
+    this.origins.push(origin);
   }
   kinds(): readonly ReportedFailure['kind'][] {
     return this.reported.map((failure) => failure.kind);

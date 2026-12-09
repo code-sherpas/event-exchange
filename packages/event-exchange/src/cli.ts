@@ -3,6 +3,7 @@ import type { CallFailure, Clock, StoreFailure } from './ports.js';
 import type { Publisher, PublisherSubscriptionReport } from './publisher.js';
 import type { Subscriber, SubscriberSubscriptionReport } from './subscriber.js';
 import { systemClock } from './defaults.js';
+import { describeError } from './foreign-errors.js';
 
 /**
  * The command line each application exposes in its own environment — the shell of its
@@ -107,7 +108,8 @@ function failed(failure: StoreFailure | CallFailure): CommandLineOutcome {
     case 'store-failure':
       return {
         exitCode: 1,
-        output: `the database failed to ${failure.operation}: ${String(failure.cause)}`,
+        // Its class and code, never its message: command output ends up in logs too.
+        output: `the database failed to ${failure.operation}: ${describeError(failure.cause)}`,
       };
     case 'unreachable':
     case 'credentials-rejected':

@@ -122,6 +122,61 @@ the subscriber's own validator at start and processing, a validator that throws,
 `outcomes.test.ts` (the 500 for each rule); the paths themselves, the value as a whole and record
 keys, `schema.test.ts`.
 
+### What an error the library did not make leaves
+
+Required by ALEXANDRIA-899 (2026-12-09), the other half of «What a validator says»: what the
+storage throws, what an application's handler throws or rejects with, and what reaches
+`nodeListener` thrown can quote a value — Postgres writes it into
+`invalid input syntax for type uuid: "…"`, into the detail of a uniqueness violation
+(`Key (email)=(…)`), and an application into what its triggers raise. So nothing the library
+keeps as a last error, shows in `status`, prints on the command line, reports or answers over
+HTTP carries the text of an error it did not make. It carries what failed — the operation, the
+class of the error and its code: `the store failed to run a transaction: DatabaseError, code 23505`
+— which tells one failure from another and is enough to look it up, without the data. A code is
+kept only when it reads as one (letters, digits and `_ . : -`, up to 64): Postgres's SQLSTATE,
+Prisma's `P2002`, Node's `ECONNREFUSED`.
+
+**The error itself stays with the application.** It is the application's own diagnosis, so it
+reaches the application's code and nothing else:
+
+- where a failure is returned to the application's code — `record`, `status`, `resume`,
+  `unsubscribe` — the `StoreFailure` carries it in `cause`, as before;
+- where the library reports a failure that came from it, it hands it to the `FailureReporter` as
+  the report's second argument, `origin`, apart from the failure: `report(failure, { error })`.
+  The failure can go to error tracking as it is; the origin is for wherever the application may
+  keep values, or for nowhere. When the reporter fails, the failure goes to standard error and
+  the origin does not.
+
+| Where the error comes from                             | What is kept and reported                                                                                                                 | `origin` of the report                                   |
+| ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
+| The store, processing an event                         | `lastError`: `the store failed to <operation>: DatabaseError, code 23505`; after an hour, `processing-failing-for-an-hour`                | None: it is reported from what was kept, an hour later   |
+| A handler that throws or rejects, processing an event  | `lastError`: `the handler of user.changed.v1 failed unexpectedly: DatabaseError, code 22P02`; when processing stops, `processing-stopped` | What the handler threw, on `processing-stopped`          |
+| The store or a handler, subscribing (the initial copy) | The same texts as `lastError` of the subscribing state; after an hour, `subscribing-failing-for-an-hour`                                  | The error of the attempt that reaches the hour           |
+| The store, under a runner                              | After an hour, `runner-failing-for-an-hour`, with `the store failed to <operation>: <class>, code <code>`                                 | What the store threw                                     |
+| The command line's own database                        | `the database failed to <operation>: <class>, code <code>`, exit 1                                                                        | — (nothing is reported)                                  |
+| What `nodeListener`'s handler threw or rejected with   | 500 `internal-error`, always the same; `request-failed` with `error: { className, code }`                                                 | What it threw                                            |
+| What `Headers` threw building the `Request`            | 500 `internal-error`; `request-failed` with `error: { className: 'TypeError' }`                                                           | None: it quotes the header refused, which can be a token |
+
+**What a handler declares is the application's text.** A `transient` or `permanent` failure a
+handler returns is kept and reported with the `reason` it wrote, as it wrote it: the application
+keeps it free of values — `describeError(cause)` gives the same class and code the library uses.
+
+**Not changed, and why.** The texts that describe the network and the identity provider —
+`fetch` failing, a token endpoint's `error_description`, the verifier's reasons — describe this
+application's own calls and credentials, never an event nor a person, and stay as they are. The
+message of an answer another application gives with the library's error shape is the library's
+own text on the other side (see «What a validator says»); an answer from something in front of
+it — a proxy, a framework's error handler — is not told apart.
+
+**Upgrading.** A `lastError` stored before the upgrade keeps its text until its queue moves
+again or is resumed.
+
+The cells: through the runners, `foreign-error-text.test.ts` (the store and a handler,
+processing and subscribing, a runner, the command line, a declared reason, what is kept of each
+kind of error); `nodeListener`, `http/node.test.ts`; against a real Postgres,
+`tests/e2e/foreign-error-text.test.ts` (a handler throwing `invalid input syntax for type uuid`,
+and a commit refused by a trigger that raises with the value).
+
 ### When the subscriber is taken off the allow list
 
 Decided by David on 2026-12-09: taking an application off the publisher's list, or taking
@@ -264,9 +319,11 @@ processing an event and deleting it from the inbox commit together; nothing is e
   written. It is a 500 whose body is always `internal-error`, "the request could not be
   answered" — what was thrown is never sent to the caller — or, when the headers had already
   gone, the connection is closed; and it is reported once, as `request-failed`, with the
-  method, the path without its query, why it failed, whether the headers had gone, and what
-  was thrown — never the body nor the headers: when the `Request` was not built, the message
-  of what was thrown is withheld, because `Headers` quotes there the header it refused.
+  method, the path without its query, why it failed, whether the headers had gone, and the
+  class and code of what was thrown — never the body, the headers nor what was thrown says. What
+  the handler threw goes to the reporter apart, as the report's `origin`; what `Headers` threw
+  when the `Request` was not built does not even go there, because it quotes the header it
+  refused («What an error the library did not make leaves»).
   `createEventExchange` hands its `reporter` to `nodeListener`; `toNodeListener` called on its
   own, without one, writes it to standard error, and so does a reporter that throws or
   rejects. Either way the process keeps serving; the cells are in `http/node.test.ts`.
@@ -289,7 +346,8 @@ processing an event and deleting it from the inbox commit together; nothing is e
   cannot fix it, so the queue stops after its retries, reported with
   `refused with 413 body-too-large: …` as its last error, which `status` shows. It resumes by
   hand once the subscriber has raised its limit, and nothing is skipped meanwhile.
-- **Process**: processed; transient; permanent; unexpected (permanent).
+- **Process**: processed; transient; permanent; unexpected (permanent): no handler for the type,
+  or a handler that throws or rejects, kept by the class and code of what it threw.
 - **Obtain a credential**: the stored token, still valid; renewed; the provider not answering
   (transient); credentials refused (permanent, reported); a stored token that cannot be
   decrypted (discarded, and another is asked for).

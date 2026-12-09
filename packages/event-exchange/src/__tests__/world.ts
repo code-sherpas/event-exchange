@@ -159,8 +159,8 @@ export class Copy {
   readonly byId = new Map<string, { person: Person; version: number }>();
   /** Versions of deletions seen, so a late change does not bring someone back. */
   readonly applied: Array<{ type: string; subject: string; version: number }> = [];
-  /** When set, the handler fails with it. */
-  failWith: HandlerFailure | 'throw' | undefined;
+  /** When set, the handler fails with it, or throws: what it is given, or an error of its own. */
+  failWith: HandlerFailure | 'throw' | { readonly throws: unknown } | undefined;
 
   readonly changed: SubscribedEventType<MemoryTransaction>;
 
@@ -189,6 +189,7 @@ export class Copy {
   private fail(): ResultAsync<void, HandlerFailure> | undefined {
     if (this.failWith === undefined) return undefined;
     if (this.failWith === 'throw') throw new Error('the handler exploded');
+    if ('throws' in this.failWith) throw this.failWith.throws;
     return errAsync(this.failWith);
   }
 

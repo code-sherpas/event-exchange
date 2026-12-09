@@ -10,6 +10,7 @@ import type {
 import { LONG_FAILURE_MS } from './subscriptions.js';
 import { noLeaseRequired, randomIds, systemClock } from './defaults.js';
 import { report } from './reporting.js';
+import { describeError } from './foreign-errors.js';
 
 /**
  * The runner delivers (in a publisher) and processes (in a subscriber) inside the
@@ -137,12 +138,16 @@ export function createRunner(config: RunnerConfig): Runner {
         failingSince = since;
         if (!longFailureReported && clock.now().getTime() - since.getTime() >= LONG_FAILURE_MS) {
           longFailureReported = true;
-          report(config.reporter, {
-            kind: 'runner-failing-for-an-hour',
-            role: config.role,
-            failingSince: since,
-            lastError: `the store failed to ${failure.operation}: ${String(failure.cause)}`,
-          });
+          report(
+            config.reporter,
+            {
+              kind: 'runner-failing-for-an-hour',
+              role: config.role,
+              failingSince: since,
+              lastError: `the store failed to ${failure.operation}: ${describeError(failure.cause)}`,
+            },
+            { error: failure.cause },
+          );
         }
         return failure;
       });
