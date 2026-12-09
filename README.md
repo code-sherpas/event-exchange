@@ -76,15 +76,29 @@ replays. In production it runs once, before the schema exists.
 
 ## Configuring an application
 
+The examples are two applications: `identity-web-service` publishes the users it owns, and
+`alexandria-web-application` keeps a copy of them. Each block starts with the file it would be
+and, when it belongs to only one of them, the application. Both use Prisma, with modules of
+their own that the examples import and do not show: `src/prisma.ts` (the `PrismaClient`),
+`src/environment.ts` (the environment, already validated, so every value is a string),
+`src/error-tracking.ts`, and the business logic each one calls.
+
+Every function of the library returns a `Result` or a `ResultAsync` from `neverthrow`,
+creating the exchange included: a misconfiguration is a value, and the application decides
+what to do with it. `tests/readme/readme-examples.test.ts` compiles every block of this file
+against the packages, so the examples cannot drift from the code.
+
 ### Its database
 
 The storage only speaks SQL through what you hand it. With Prisma:
 
 ```ts
+// src/event-exchange/database.ts
 import type { PostgresDatabase } from '@code-sherpas/event-exchange-postgres';
-import { Prisma } from '@prisma/client';
+import type { Prisma } from '@prisma/client';
+import { prisma } from '../prisma.js';
 
-type Transaction = Prisma.TransactionClient;
+export type Transaction = Prisma.TransactionClient;
 
 export const eventExchangeDatabase: PostgresDatabase<Transaction> = {
   transaction: (work) => prisma.$transaction(work, { isolationLevel: 'ReadCommitted' }),
@@ -98,7 +112,15 @@ export const eventExchangeDatabase: PostgresDatabase<Transaction> = {
 ### Publishing
 
 ```ts
-import { createEventExchange } from '@code-sherpas/event-exchange';
+// src/event-exchange/exchange.ts, in identity-web-service
+import { ResultAsync, type Result } from 'neverthrow';
+import {
+  createEventExchange,
+  type ConfigurationError,
+  type DumpPage,
+  type DumpReadFailure,
+  type EventExchange,
+} from '@code-sherpas/event-exchange';
 import {
   createPostgresAccessTokenCache,
   createPostgresLeaseStore,
@@ -107,121 +129,401 @@ import {
 import {
   createClientCredentialsProvider,
   createJwtCallerIdentifier,
+  type InvalidKey,
 } from '@code-sherpas/event-exchange-oauth2';
 import { userChangedV1, userDeletedV1 } from '@code-sherpas/identity-web-service-events';
+import { environment } from '../environment.js';
+import { errorTracking } from '../error-tracking.js';
+import { prisma } from '../prisma.js';
+import { eventExchangeDatabase, type Transaction } from './database.js';
 
-const exchange = createEventExchange<Transaction>({
-  application: 'identity-web-service',
-  basePath: '/event-exchange',
-  callerIdentifier: createJwtCallerIdentifier({
-    issuer: process.env.AUTH0_ISSUER,
-    audience: process.env.EVENT_EXCHANGE_AUDIENCE, // this application's API identifier
-    applications: { [process.env.ALEXANDRIA_CLIENT_ID]: 'alexandria-web-application' },
-  }),
-  credentials: createClientCredentialsProvider({
-    issuer: process.env.AUTH0_ISSUER,
-    clientId: process.env.EVENT_EXCHANGE_CLIENT_ID,
-    clientSecret: process.env.EVENT_EXCHANGE_CLIENT_SECRET,
-    audiences: { 'alexandria-web-application': process.env.ALEXANDRIA_EVENT_EXCHANGE_AUDIENCE },
-    cache: createPostgresAccessTokenCache(eventExchangeDatabase.pool),
-    encryptionKey: process.env.EVENT_EXCHANGE_TOKEN_KEY, // openssl rand -base64 32
-  })._unsafeUnwrap(),
-  reporter: { report: (failure) => errorTracking.capture(failure) },
-  leases: createPostgresLeaseStore(eventExchangeDatabase.pool),
-  publisher: {
-    eventTypes: [
-      { type: 'user.changed.v1', schema: userChangedV1, dump: readUsersPage },
-      { type: 'user.deleted.v1', schema: userDeletedV1 },
-    ],
-    // Who may receive what. Anything else is refused.
-    allowList: { 'alexandria-web-application': ['user.changed.v1', 'user.deleted.v1'] },
-    store: createPostgresPublisherStore(eventExchangeDatabase, {
-      application: 'identity-web-service',
+/** The current state of every user, a page at a time, for a new subscription's initial copy. */
+function readUsersPage(page: {
+  readonly cursor: string | null;
+  readonly limit: number;
+}): ResultAsync<DumpPage, DumpReadFailure> {
+  return ResultAsync.fromPromise(
+    prisma.user.findMany({
+      where: page.cursor === null ? {} : { id: { gt: page.cursor } },
+      orderBy: { id: 'asc' },
+      take: page.limit,
     }),
-  },
-});
+    (cause): DumpReadFailure => ({ kind: 'dump-read-failure', cause }),
+  ).map((users) => ({
+    items: users.map((user) => ({
+      subject: user.id,
+      subjectVersion: user.version,
+      data: { id: user.id, email: user.email },
+    })),
+    nextCursor: users.length < page.limit ? null : (users.at(-1)?.id ?? null),
+  }));
+}
+
+export function createIdentityEventExchange(): Result<
+  EventExchange<Transaction>,
+  InvalidKey | ConfigurationError
+> {
+  return createClientCredentialsProvider({
+    issuer: environment.AUTH0_ISSUER,
+    clientId: environment.EVENT_EXCHANGE_CLIENT_ID,
+    clientSecret: environment.EVENT_EXCHANGE_CLIENT_SECRET,
+    // The API identifier of each application this one calls: here, to deliver to it.
+    audiences: { 'alexandria-web-application': environment.ALEXANDRIA_EVENT_EXCHANGE_AUDIENCE },
+    cache: createPostgresAccessTokenCache(eventExchangeDatabase.pool),
+    encryptionKey: environment.EVENT_EXCHANGE_TOKEN_KEY, // openssl rand -base64 32
+  }).andThen((credentials) =>
+    createEventExchange<Transaction>({
+      application: 'identity-web-service',
+      basePath: '/event-exchange',
+      callerIdentifier: createJwtCallerIdentifier({
+        issuer: environment.AUTH0_ISSUER,
+        audience: environment.EVENT_EXCHANGE_AUDIENCE, // this application's API identifier
+        // The client id of each application that calls this one, and its name.
+        applications: { [environment.ALEXANDRIA_CLIENT_ID]: 'alexandria-web-application' },
+      }),
+      credentials,
+      reporter: { report: (failure) => errorTracking.capture(failure) },
+      leases: createPostgresLeaseStore(eventExchangeDatabase.pool),
+      publisher: {
+        eventTypes: [
+          { type: 'user.changed.v1', schema: userChangedV1, dump: readUsersPage },
+          // A deletion describes no state of its own: its initial copy is empty.
+          { type: 'user.deleted.v1', schema: userDeletedV1 },
+        ],
+        // Who may receive what. Anything else is refused.
+        allowList: { 'alexandria-web-application': ['user.changed.v1', 'user.deleted.v1'] },
+        store: createPostgresPublisherStore(eventExchangeDatabase, {
+          application: 'identity-web-service',
+        }),
+      },
+    }),
+  );
+}
+
+/** A misconfiguration stops the application from starting, saying what is wrong. */
+export function failToStart(failure: unknown): never {
+  throw new Error(`event-exchange cannot start: ${JSON.stringify(failure)}`);
+}
+
+export const exchange = createIdentityEventExchange().match((created) => created, failToStart);
+// `exchange.publisher` is undefined only when the configuration has no `publisher`.
+export const publisher = exchange.publisher ?? failToStart('no publisher is configured');
 ```
+
+`createClientCredentialsProvider` fails with `invalid-encryption-key` when the key is not 32
+bytes in base64; `createEventExchange` fails with `invalid-configuration` and the list of
+problems: a name that is not an application name, a type without its major version, an allow
+list that gives a type nobody publishes.
+
+A `dump` reads the current state of every aggregate of its type, a page at a time, ordered by
+a cursor of your choice: `null` asks for the first page, and a `nextCursor` of `null` says
+there are no more.
 
 Each business operation records its events last, in its own transaction:
 
 ```ts
-exchange.publisher.record(transaction, [
-  {
-    type: 'user.changed.v1',
-    subject: user.id,
-    subjectVersion: user.version,
-    data: { id: user.id, email: user.email },
-  },
-]);
+// src/event-exchange/record-user-changed.ts, in identity-web-service
+import type { ResultAsync } from 'neverthrow';
+import type { RecordFailure } from '@code-sherpas/event-exchange';
+import type { User } from '../users/user.js';
+import type { Transaction } from './database.js';
+import { publisher } from './exchange.js';
+
+export function recordUserChanged(
+  transaction: Transaction,
+  user: User,
+): ResultAsync<void, RecordFailure> {
+  return publisher.record(transaction, [
+    {
+      type: 'user.changed.v1',
+      subject: user.id,
+      subjectVersion: user.version,
+      data: { id: user.id, email: user.email },
+    },
+  ]);
+}
 ```
 
-Declare an interface for it in your business logic and implement it with `record`, rather than
-calling the library from the domain. `dump` reads the current state of every aggregate of a
-type, a page at a time, ordered by a cursor of your choice.
+Declare an interface for it in your business logic and implement it with a function like this
+one, rather than calling the library from the domain. When it fails — a type not published, an
+invalid subject or version, data its schema refuses, the database — the operation fails too and
+its transaction rolls back, so neither the change nor the event stays.
 
 ### Subscribing
 
 ```ts
-import { handle } from '@code-sherpas/event-exchange';
-import { userChangedV1 } from '@code-sherpas/identity-web-service-events';
+// src/event-exchange/exchange.ts, in alexandria-web-application
+import type { Result, ResultAsync } from 'neverthrow';
+import {
+  createEventExchange,
+  handle,
+  type ConfigurationError,
+  type EventExchange,
+  type HandlerFailure,
+  type ReceivedState,
+} from '@code-sherpas/event-exchange';
+import {
+  createPostgresAccessTokenCache,
+  createPostgresLeaseStore,
+  createPostgresSubscriberStore,
+} from '@code-sherpas/event-exchange-postgres';
+import {
+  createClientCredentialsProvider,
+  createJwtCallerIdentifier,
+  type InvalidKey,
+} from '@code-sherpas/event-exchange-oauth2';
+import {
+  userChangedV1,
+  userDeletedV1,
+  type UserChangedV1,
+  type UserDeletedV1,
+} from '@code-sherpas/identity-web-service-events';
+import { environment } from '../environment.js';
+import { errorTracking } from '../error-tracking.js';
+import { forgetPerson, keepPerson, type PeopleFailure } from '../people/people.js';
+import { eventExchangeDatabase, type Transaction } from './database.js';
 
-createEventExchange<Transaction>({
-  application: 'alexandria-web-application',
-  basePath: '/event-exchange',
-  /* callerIdentifier, credentials, reporter, leases: as above */
-  subscriber: {
-    baseUrl: process.env.EVENT_EXCHANGE_BASE_URL, // https://alexandria.example/event-exchange
-    publishers: { 'identity-web-service': process.env.IDENTITY_EVENT_EXCHANGE_URL },
-    subscriptions: [
-      {
-        publisher: 'identity-web-service',
-        eventTypes: [
-          handle('user.changed.v1', userChangedV1, (state, transaction) =>
-            keepPerson(state, transaction),
-          ),
+function toHandlerFailure(failure: PeopleFailure): HandlerFailure {
+  switch (failure.kind) {
+    case 'database-unavailable':
+      return { kind: 'transient', reason: failure.message };
+    case 'invalid-person':
+      return { kind: 'permanent', reason: failure.message };
+  }
+}
+
+function keepChangedUser(
+  state: ReceivedState<UserChangedV1>,
+  transaction: Transaction,
+): ResultAsync<void, HandlerFailure> {
+  return keepPerson(transaction, {
+    id: state.data.id,
+    email: state.data.email,
+    version: state.subjectVersion,
+  }).mapErr(toHandlerFailure);
+}
+
+function forgetDeletedUser(
+  state: ReceivedState<UserDeletedV1>,
+  transaction: Transaction,
+): ResultAsync<void, HandlerFailure> {
+  return forgetPerson(transaction, { id: state.subject, version: state.subjectVersion }).mapErr(
+    toHandlerFailure,
+  );
+}
+
+export function createAlexandriaEventExchange(): Result<
+  EventExchange<Transaction>,
+  InvalidKey | ConfigurationError
+> {
+  return createClientCredentialsProvider({
+    issuer: environment.AUTH0_ISSUER,
+    clientId: environment.EVENT_EXCHANGE_CLIENT_ID,
+    clientSecret: environment.EVENT_EXCHANGE_CLIENT_SECRET,
+    // Here, to subscribe and to take the initial copy.
+    audiences: { 'identity-web-service': environment.IDENTITY_EVENT_EXCHANGE_AUDIENCE },
+    cache: createPostgresAccessTokenCache(eventExchangeDatabase.pool),
+    encryptionKey: environment.EVENT_EXCHANGE_TOKEN_KEY,
+  }).andThen((credentials) =>
+    createEventExchange<Transaction>({
+      application: 'alexandria-web-application',
+      basePath: '/event-exchange',
+      callerIdentifier: createJwtCallerIdentifier({
+        issuer: environment.AUTH0_ISSUER,
+        audience: environment.EVENT_EXCHANGE_AUDIENCE,
+        // Here, the publishers that deliver to this application.
+        applications: { [environment.IDENTITY_CLIENT_ID]: 'identity-web-service' },
+      }),
+      credentials,
+      reporter: { report: (failure) => errorTracking.capture(failure) },
+      leases: createPostgresLeaseStore(eventExchangeDatabase.pool),
+      subscriber: {
+        baseUrl: environment.EVENT_EXCHANGE_BASE_URL, // https://alexandria.example/event-exchange
+        publishers: { 'identity-web-service': environment.IDENTITY_EVENT_EXCHANGE_URL },
+        subscriptions: [
+          {
+            publisher: 'identity-web-service',
+            eventTypes: [
+              handle('user.changed.v1', userChangedV1, keepChangedUser),
+              handle('user.deleted.v1', userDeletedV1, forgetDeletedUser),
+            ],
+          },
         ],
+        store: createPostgresSubscriberStore(eventExchangeDatabase),
       },
-    ],
-    store: createPostgresSubscriberStore(eventExchangeDatabase),
-  },
-});
+    }),
+  );
+}
+
+export function failToStart(failure: unknown): never {
+  throw new Error(`event-exchange cannot start: ${JSON.stringify(failure)}`);
+}
+
+export const exchange = createAlexandriaEventExchange().match((created) => created, failToStart);
 ```
 
-A handler is a thin adapter: it translates the state into one entry point of your business
-logic, runs in the same transaction that deletes the event from the inbox, applies the version
-rule, gives the same result for a repeat, and returns `transient` for a failure that fixes
-itself — something from another publisher not there yet — or `permanent` for one that does
-not. A handler that throws is permanent.
+`handle` types each handler after its schema: `state.data` is what the publisher's events
+package says the type carries. A handler is a thin adapter: it translates the state into one
+entry point of your business logic, runs in the same transaction that deletes the event from
+the inbox, and returns `transient` for a failure that fixes itself — the database, something
+from another publisher not there yet — or `permanent` for one that does not. A handler that
+throws, or whose result rejects, is permanent. The entry point applies the version rule —
+it stores the state only when `subjectVersion` is greater than the version it holds — and
+gives the same result for a repeat. States from the initial copy go through the same handler
+as events, with `origin.kind` set to `initial-copy`.
+
+An application can publish and subscribe at once: give `createEventExchange` both `publisher`
+and `subscriber`, with the audiences and the callers of both.
 
 ### Routes and start
 
 Subscribers receive over HTTPS: a publisher refuses a delivery address over plain HTTP unless
 `allowHttpDeliveryUrls` is set, which is only for tests and local development.
 
-Every route hangs from `basePath`: `POST /v1/subscriptions`, `DELETE /v1/subscriptions/{id}`,
-`GET /v1/subscriptions/{id}/dump`, `POST /v1/subscriptions/{id}/activate` on a publisher, and
-`POST /v1/deliveries` on a subscriber. Every call is authenticated as an application.
+`handleRequest` takes a `Request` and answers a `Response`; `nodeListener` is the same for
+Node's `http`. Both serve every route under `basePath`, so it must be where they are mounted:
 
 ```ts
-// Next.js: app/event-exchange/[...path]/route.ts
+// app/event-exchange/[...path]/route.ts, a Next.js route handler
+import { exchange } from '../../../src/event-exchange/exchange.js';
+
 export const GET = exchange.handleRequest;
 export const POST = exchange.handleRequest;
 export const DELETE = exchange.handleRequest;
-
-// Express
-app.use('/event-exchange', exchange.nodeListener);
-
-// At start, and on shutdown
-(await exchange.start()).match(
-  () => undefined,
-  (failure) => {
-    throw new Error(`event-exchange did not start: ${JSON.stringify(failure)}`);
-  },
-);
-process.on('SIGTERM', () => exchange.stop());
 ```
 
-`start` refuses while a type no longer published still has subscribers, naming them.
+```ts
+// src/server.ts, Node's http
+import { createServer } from 'node:http';
+import { exchange } from './event-exchange/exchange.js';
+
+createServer(exchange.nodeListener).listen(3000);
+```
+
+With Express, `app.use('/event-exchange', exchange.nodeListener)`, before any body parser such
+as `express.json()`: the listener reads the request's body itself, and behind a parser that
+has already read it every request with a body fails with a 500.
+
+Start the runners once the application is up — in Next.js, from `register` in
+`instrumentation.ts`:
+
+```ts
+// src/event-exchange/start.ts
+import { exchange, failToStart } from './exchange.js';
+
+export async function startEventExchange(): Promise<void> {
+  await exchange.start().match(() => undefined, failToStart);
+  process.on('SIGTERM', () => void exchange.stop());
+}
+```
+
+`start` refuses while a type no longer published still has subscribers, naming them, and when
+the database does not answer.
+
+### The routes
+
+The library calls these routes itself, and answers them: an application never calls them by
+hand. They are here for whoever has to read a request in a log or a trace.
+
+Every route hangs from the application's base URL — its origin and `basePath` — and every call
+carries `Authorization: Bearer <access token>`, from the caller's `credentials`. Every body is
+JSON, and every refusal is
+
+```json
+{ "error": { "code": "not-authorized", "message": "not authorized to receive: user.deleted.v1" } }
+```
+
+On every route, the caller can be refused before anything else: 401 with `missing-credentials`,
+`malformed-token`, `invalid-token`, `expired-token`, `wrong-audience`, `person-token` or
+`unknown-application`, or 503 `verifier-unavailable` when the keys cannot be fetched. A path
+that is not a route answers 404 `unknown-route`, a route with another method 405
+`method-not-allowed`, a body that is not JSON 400 `invalid-json`, and a database that does not
+answer 503 `temporarily-unavailable`. A route of a role the application does not play — a
+delivery to an application that subscribes to nothing — answers 404 `unknown-route`.
+
+**Subscribe** — on the publisher, `POST /v1/subscriptions`:
+
+```json
+{
+  "types": ["user.changed.v1", "user.deleted.v1"],
+  "deliveryUrl": "https://alexandria.example/event-exchange/v1/deliveries"
+}
+```
+
+Answers 201 `{ "id": "<subscription id>", "state": "initial-copy" }` when it creates the
+subscription, and 200 with its `id` and `state` (`initial-copy`, `active` or `stopped`) when
+the caller already had one with those types; a different `deliveryUrl` then replaces the one
+it had. Refused with 400 `invalid-request` (not that shape, no types, a `deliveryUrl` that is
+not HTTPS), 400 `unknown-type` (not published here), 403 `not-authorized` (the allow list does
+not give it those types) and 409 `different-types` (it is subscribed to others: unsubscribe
+first).
+
+**Unsubscribe** — on the publisher, `DELETE /v1/subscriptions/{id}`, no body. Answers 204.
+Refused with 404 `subscription-not-found` and 403 `not-your-subscription`.
+
+**Initial copy, one page** — on the publisher,
+`GET /v1/subscriptions/{id}/dump?type=user.changed.v1&limit=100&cursor=<cursor>`. `type` is
+required and must be one of the subscription's; `limit` goes from 1 to 500, 100 when left out;
+`cursor` is left out for the first page and is then the `nextCursor` of the page before.
+Answers 200:
+
+```json
+{
+  "items": [
+    {
+      "subject": "4f0b8a52-3c1e-4c7a-9d55-0e6f2b9f1a10",
+      "subjectversion": 3,
+      "data": { "id": "4f0b8a52-3c1e-4c7a-9d55-0e6f2b9f1a10", "email": "ada@example.com" }
+    }
+  ],
+  "nextCursor": "4f0b8a52-3c1e-4c7a-9d55-0e6f2b9f1a10"
+}
+```
+
+`nextCursor` is `null` on the last page. Refused with 400 `invalid-request` (no type, a limit
+out of range), 400 `type-not-in-subscription`, 404 `subscription-not-found`, 403
+`not-your-subscription`, 403 `not-authorized` (the allow list no longer gives it every type it
+has) and 409 `not-in-initial-copy` (it is already active or stopped). 503 `dump-read-failure`
+when the publisher's `dump` fails, and 500 `invalid-dump-item` when what it read does not
+satisfy the type's schema.
+
+**Activate** — on the publisher, `POST /v1/subscriptions/{id}/activate`, no body, once the
+initial copy is taken. Answers 200 `{ "state": "active" }`, also when it was already active.
+Refused with 404 `subscription-not-found`, 403 `not-your-subscription`, 403 `not-authorized`
+and 409 `subscription-stopped`.
+
+**Deliver** — on the subscriber, `POST /v1/deliveries`, to the `deliveryUrl` it subscribed
+with:
+
+```json
+{
+  "subscription": "<subscription id>",
+  "events": [
+    {
+      "specversion": "1.0",
+      "id": "b3a7c0de-5d1f-4e2a-8c3b-9f6e1d2a4b5c",
+      "source": "identity-web-service",
+      "type": "user.changed.v1",
+      "subject": "4f0b8a52-3c1e-4c7a-9d55-0e6f2b9f1a10",
+      "time": "2026-12-09T10:15:30.123Z",
+      "datacontenttype": "application/json",
+      "data": { "id": "4f0b8a52-3c1e-4c7a-9d55-0e6f2b9f1a10", "email": "ada@example.com" },
+      "position": 42,
+      "subjectversion": 4,
+      "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    }
+  ]
+}
+```
+
+`subscription` is the id the publisher gave it; `events` holds at most 100, in increasing
+order of `position`, each from the caller (`source`), with an `id` that is a UUIDv4 and a
+`time` in UTC, ISO 8601 with milliseconds. Answers 200 `{ "acceptedUpTo": 42 }`: the
+subscriber has stored everything up to that position, and a batch it already had is accepted
+again without storing anything. Refused, for the whole batch, with 400 `invalid-batch` (not
+that shape, over 100 events, out of order, an envelope that is not valid, an event from
+another source), 404 `subscription-not-found`, 403 `not-your-subscription`, 400
+`type-not-in-subscription` and 422 `event-does-not-satisfy-schema`.
 
 ### The command line
 
@@ -230,6 +532,8 @@ configuration:
 
 ```ts
 // scripts/event-exchange.ts
+import { exchange } from '../src/event-exchange/exchange.js';
+
 const { exitCode, output } = await exchange.commandLine(process.argv.slice(2));
 console.log(output);
 process.exit(exitCode);
@@ -241,8 +545,11 @@ event-exchange resume <subscription-id>    resume a stopped queue; it is retried
 event-exchange unsubscribe <subscription-id>
 ```
 
-Unsubscribing from the subscriber also unsubscribes at the publisher. A subscription declared
-in code is requested again at the next start, so unsubscribing and restarting rebuilds the copy.
+It exits with 0 when the command did what it says; 1 when it was refused, or the database or
+the publisher did not answer; and 2, with the usage, for a command it does not know or one
+without its subscription id. Unsubscribing from the
+subscriber also unsubscribes at the publisher. A subscription declared in code is requested
+again at the next start, so unsubscribing and restarting rebuilds the copy.
 
 ### What is reported
 
@@ -264,7 +571,7 @@ reporter, test credentials that need no identity provider, and an in-memory netw
 
 ```sh
 pnpm install
-pnpm test:unit        # the core, cell by cell, with the in-memory implementations; OAuth against a local issuer
+pnpm test:unit        # the core, cell by cell, with the in-memory implementations; OAuth against a local issuer; this README's examples compile
 pnpm test:postgres    # the storage against a Postgres of its own, with concurrency (needs Docker)
 pnpm test:e2e         # applications with their own databases and servers, over HTTP (needs Docker)
 pnpm lint && pnpm format:check && pnpm typecheck

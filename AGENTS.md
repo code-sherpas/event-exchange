@@ -124,6 +124,11 @@ it is in `README.md`; the transition tables and every operation's outcomes are i
 - **Tests at four levels**: `pnpm test:unit` (the core cell by cell; OAuth against a local
   issuer), `pnpm test:postgres` and `pnpm test:e2e` (both start a Postgres of their own with
   `scripts/with-test-postgres.sh` and remove it). Each cell of `docs/state-model.md` has its test.
+- **The README's examples compile**: every TypeScript block starts with the file it is
+  (`// src/…ts, in <application>`), and `tests/readme/readme-examples.test.ts`, in
+  `pnpm test:unit`, compiles them against the packages' sources. A change to the public API
+  updates the README in the same change; what the examples import from outside the repository
+  is declared in `tests/readme/`.
 - **A migration is never edited once released.** A change to the tables is a new file in
   `packages/event-exchange-postgres/migrations/`, numbered after the last, that every
   application copies into its own migrations; it follows expand-contract.
