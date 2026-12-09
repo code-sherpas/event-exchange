@@ -379,7 +379,7 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
     discarded: DiscardedInbox,
   ): void {
     if (discarded.count === 0) return;
-    reporter.report({
+    report(reporter, {
       kind: 'unprocessed-events-discarded',
       subscriptionId,
       publisher,
