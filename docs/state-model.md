@@ -60,12 +60,16 @@ validators write with the value they refused. An item with no subject is reporte
 **A repeat is reported again**, because the publisher answers each request without keeping
 anything about the ones before: remembering what it already reported would need state shared by
 every instance and kept across restarts, and it would hide that the defect is still there. The
-subscriber takes the 500 for a transient failure and asks again waiting 1 s doubling up to 1 h,
-so the reports slow to one an hour, and stop with the first request after the item is fixed.
+subscriber takes the 500 for a transient failure and asks again waiting 1 s doubling up to 1 h:
+for each subscriber and type, about a dozen reports in the first hour and one an hour after
+that, until the first request after the item is fixed. That volume is bounded and it says the
+defect is still there; an error tracker that groups by kind and subject shows it as one issue.
 
-**For the subscriber nothing changes**: it is refused, retries without end, reports nothing of
-its own and copies nothing from that type until the page is served; the 24-hour
-`initial-copy-stuck` still follows if nobody fixes it.
+**For the subscriber nothing else changes**: it is refused, retries without end and copies
+nothing from that type until the page is served. After an hour of it, it reports
+`subscribing-failing-for-an-hour`, as for any failure at start, and its `lastError` is the
+publisher's answer, which carries the schema's messages; the 24-hour `initial-copy-stuck`
+still follows in the publisher if nobody fixes it.
 
 ### When the subscriber is taken off the allow list
 

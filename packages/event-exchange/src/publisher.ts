@@ -416,16 +416,18 @@ function buildPublisher<Transaction>(config: PublisherConfig<Transaction>): Publ
       });
     return validateAgainstSchema(declared.type, declared.schema, item.data)
       .map(() => item)
-      .mapErr((violation) => ({
-        kind: 'invalid-dump-item' as const,
-        type: declared.type,
-        item: {
-          kind: 'does-not-satisfy-schema' as const,
-          subject: item.subject,
-          subjectVersion: item.subjectVersion,
-        },
-        problem: `subject ${item.subject}: ${violation.issues.join('; ')}`,
-      }));
+      .mapErr(function itemDoesNotSatisfySchema(violation): DumpFailure {
+        return {
+          kind: 'invalid-dump-item',
+          type: declared.type,
+          item: {
+            kind: 'does-not-satisfy-schema',
+            subject: item.subject,
+            subjectVersion: item.subjectVersion,
+          },
+          problem: `subject ${item.subject}: ${violation.issues.join('; ')}`,
+        };
+      });
   }
 
   /**
