@@ -552,7 +552,8 @@ On every route, the caller can be refused before anything else: 401 with `missin
 `malformed-token`, `invalid-token`, `expired-token`, `wrong-audience`, `person-token` or
 `unknown-application`, or 503 `verifier-unavailable` when the keys cannot be fetched. A path
 that is not a route answers 404 `unknown-route`, a route with another method 405
-`method-not-allowed`, a body that is not JSON 400 `invalid-json`, a body larger than
+`method-not-allowed`, a body that is not JSON 400 `invalid-json`, one that cannot be read to its end 400
+`unreadable-body`, a body larger than
 `maxRequestBodyBytes` 413 `body-too-large`, and a database that does not answer 503
 `temporarily-unavailable`. A route of a role the application does not play — a
 delivery to an application that subscribes to nothing — answers 404 `unknown-route`.

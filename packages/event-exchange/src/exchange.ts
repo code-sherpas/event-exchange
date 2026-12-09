@@ -19,7 +19,11 @@ import {
 } from './publisher.js';
 import { createSubscriber, type Subscriber, type SubscriptionDeclaration } from './subscriber.js';
 import { createRunner, type Runner } from './runner.js';
-import { createRequestHandler, type RequestHandler } from './http/server.js';
+import {
+  DEFAULT_MAX_REQUEST_BODY_BYTES,
+  createBoundedRequestHandler,
+  type RequestHandler,
+} from './http/server.js';
 import { createHttpPublisherClient, createHttpSubscriberClient } from './http/client.js';
 import { toNodeListener } from './http/node.js';
 import { joinUrl, routes } from './http/routes.js';
@@ -183,15 +187,15 @@ export function createEventExchange<Transaction>(
   if (publisherRunner !== undefined) publisher?.onRecorded(publisherRunner.wake);
   if (subscriberRunner !== undefined) subscriber?.onReceived(subscriberRunner.wake);
 
-  const handleRequest = createRequestHandler({
-    basePath: config.basePath,
-    callerIdentifier: config.callerIdentifier,
-    ...(config.maxRequestBodyBytes === undefined
-      ? {}
-      : { maxRequestBodyBytes: config.maxRequestBodyBytes }),
-    ...(publisher === undefined ? {} : { publisher }),
-    ...(subscriber === undefined ? {} : { subscriber }),
-  });
+  const handleRequest = createBoundedRequestHandler(
+    {
+      basePath: config.basePath,
+      callerIdentifier: config.callerIdentifier,
+      ...(publisher === undefined ? {} : { publisher }),
+      ...(subscriber === undefined ? {} : { subscriber }),
+    },
+    config.maxRequestBodyBytes ?? DEFAULT_MAX_REQUEST_BODY_BYTES,
+  );
 
   return ok({
     publisher,
