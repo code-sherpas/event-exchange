@@ -442,7 +442,7 @@ function buildPublisher<Transaction>(config: PublisherConfig<Transaction>): Publ
     return function reportIfInvalidItem(failure) {
       switch (failure.kind) {
         case 'invalid-dump-item':
-          reporter.report({
+          report(reporter, {
             kind: 'invalid-dump-item',
             subscriptionId: subscription.id,
             subscriber: subscription.subscriber,
