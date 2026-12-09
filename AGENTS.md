@@ -129,4 +129,11 @@ it is in `README.md`; the transition tables and every operation's outcomes are i
   application copies into its own migrations; it follows expand-contract.
 - **A change to a package carries a changeset** (`pnpm changeset`). Releasing is in
   `docs/release-setup.md`.
+- **The three packages share one version, always**: `.changeset/config.json` puts them in one
+  `fixed` group. Changesets 2 bumps a peer dependent to a major whenever the core leaves its
+  peer range, and a fixed group spreads that major to all three — which is how 0.1.0 of the
+  core was released with 1.0.0 of the other two. So the peer range of the core covers the whole
+  of 0.x (`workspace:>=0.1.0 <1.0.0`), and
+  `onlyUpdatePeerDependentsWhenOutOfRange` keeps a minor of the core from bumping them to a
+  major. A deliberate 1.0.0 moves that range to `<2.0.0` in the same change.
 - **Push with `git push`; `main` changes only through the merge queue.**
