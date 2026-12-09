@@ -48,7 +48,10 @@ function sendRaw(port: number, raw: string): Promise<RawAnswer> {
     }, 2000);
     socket.setEncoding('latin1');
     socket.on('data', (chunk: string) => (received += chunk));
-    socket.on('error', reject);
+    socket.on('error', function failed(error) {
+      clearTimeout(timer);
+      reject(error);
+    });
     socket.on('close', function answered() {
       clearTimeout(timer);
       const [head = '', body = ''] = received.split('\r\n\r\n');
@@ -143,6 +146,25 @@ describe('a request the listener cannot read as one', () => {
   });
 });
 
+describe('behind Express, which keeps the whole path in originalUrl', () => {
+  it('refuses an originalUrl that is not a URL with 400, and keeps serving', async () => {
+    const listener = subscriberListener();
+    const port = await serve(function expressLike(request, response) {
+      const mounted = Object.assign(request, {
+        originalUrl: request.url === '/broken' ? '//[' : request.url,
+      });
+      listener(mounted, response);
+    });
+
+    const refused = await sendRaw(port, request('GET /broken HTTP/1.1'));
+    expect(refused.status).toBe(400);
+    expect(JSON.parse(refused.body)).toEqual({
+      error: { code: 'malformed-request', message: 'the request target is not a valid URL' },
+    });
+    expect((await sendRaw(port, UNKNOWN_ROUTE)).status).toBe(404);
+  });
+});
+
 describe('a caller that goes away mid-request', () => {
   it('keeps serving when the caller closes the connection halfway through the body', async () => {
     const port = await serve(subscriberListener());
@@ -171,6 +193,7 @@ describe('a handler that fails instead of answering', () => {
     throw new Error('the handler threw before answering');
   };
   const rejecting: RequestHandler = () => Promise.reject(new Error('the handler rejected'));
+  const rejectingWithNoText: RequestHandler = () => Promise.reject(Object.create(null));
   const brokenBody: RequestHandler = () =>
     Promise.resolve(
       new Response(
@@ -185,6 +208,7 @@ describe('a handler that fails instead of answering', () => {
   it.each([
     ['throws', throwing],
     ['rejects', rejecting],
+    ['rejects with something that cannot be turned into text', rejectingWithNoText],
     ['answers with a body that cannot be read', brokenBody],
   ])('answers 500 when it %s, and keeps serving', async (_situation, handler) => {
     const port = await serve(toNodeListener(handler));
