@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { okAsync } from 'neverthrow';
+import type { LeaseGuard } from './ports.js';
 import { createSubscriber } from './subscriber.js';
 import {
   MemorySubscriberStore,
@@ -9,6 +11,7 @@ import {
   PERSON_CHANGED,
   PERSON_DELETED,
   PUBLISHER,
+  PUBLISHER_URL,
   SUBSCRIBER,
   SUBSCRIBER_URL,
   createWorld,
@@ -59,6 +62,27 @@ function storeLocally(world: World, id: string): void {
     lastReceivedPosition: 0,
     revision: 1,
     processing: { kind: 'running', health: { kind: 'healthy' } },
+  });
+}
+
+/** A lease held for the first `questions` it is asked, and lost after. */
+function leaseLostAfter(questions: number): LeaseGuard {
+  let asked = 0;
+  return {
+    stillHeld() {
+      asked += 1;
+      return okAsync(asked <= questions);
+    },
+  };
+}
+
+/** The publisher stopped delivering to it, as after a permanent failure. */
+function stopAtPublisher(world: World): void {
+  const subscription = publisherSubscription(world);
+  world.publisherStore.subscriptions.set(subscription.id, {
+    ...subscription,
+    revision: subscription.revision + 1,
+    status: { kind: 'stopped', stoppedAt: world.clock.now(), lastError: 'refused' },
   });
 }
 
@@ -144,33 +168,49 @@ describe('the publisher answers that it is in initial copy, and the subscriber d
   });
 });
 
-describe('the publisher answers that it is active, and the subscriber knows it', () => {
+describe('the publisher answers that it is active or stopped, and the subscriber knows it', () => {
   // A restart, with the declaration as it was or changed: a copy is taken only when a
   // subscription starts.
   it.each([
-    { before: true, after: true },
-    { before: true, after: false },
-    { before: false, after: false },
-    { before: false, after: true },
-  ])('changes nothing, from initialCopy $before to $after', async ({ before, after }) => {
-    const world = createWorld({ initialCopy: before });
-    await world.savePeople({ id: 'ana', name: 'Ana' });
+    { state: 'active', before: true, after: true },
+    { state: 'active', before: true, after: false },
+    { state: 'active', before: false, after: false },
+    { state: 'active', before: false, after: true },
+    { state: 'stopped', before: true, after: true },
+    { state: 'stopped', before: true, after: false },
+    { state: 'stopped', before: false, after: false },
+    { state: 'stopped', before: false, after: true },
+  ] as const)(
+    'is confirmed and reads nothing, $state, from initialCopy $before to $after',
+    async ({ state, before, after }) => {
+      const world = createWorld({ initialCopy: before });
+      await world.savePeople({ id: 'ana', name: 'Ana' });
+      await world.settle();
+      const id = world.subscriptionId();
+      if (state === 'stopped') stopAtPublisher(world);
+      const dumps = dumpsRead(world);
+      const applied = appliedSubjects(world);
+      world.restartSubscriber({ initialCopy: after });
+      await world.settle();
+      expect(world.subscriber.subscriber?.subscribingStates().get(PUBLISHER)).toEqual({
+        kind: 'subscribed',
+        subscriptionId: id,
+      });
+      expect(world.subscriptionId()).toBe(id);
+      expect(publisherSubscription(world).status.kind).toBe(state);
+      expect(dumpsRead(world)).toBe(dumps);
+      expect(appliedSubjects(world)).toEqual(applied);
+    },
+  );
+
+  it('goes on receiving after a restart that changed the declaration', async () => {
+    const world = createWorld({ initialCopy: false });
     await world.settle();
-    const id = world.subscriptionId();
-    const dumps = dumpsRead(world);
-    const applied = appliedSubjects(world);
-    world.restartSubscriber({ initialCopy: after });
+    world.restartSubscriber({ initialCopy: true });
     await world.settle();
-    expect(world.subscriber.subscriber?.subscribingStates().get(PUBLISHER)).toEqual({
-      kind: 'subscribed',
-      subscriptionId: id,
-    });
-    expect(world.subscriptionId()).toBe(id);
-    expect(dumpsRead(world)).toBe(dumps);
-    expect(appliedSubjects(world)).toEqual(applied);
     await world.savePeople({ id: 'bea', name: 'Bea' });
     await world.settle();
-    expect(appliedSubjects(world)).toEqual([...applied, 'bea@1']);
+    expect(appliedSubjects(world)).toEqual(['bea@1']);
   });
 });
 
@@ -196,11 +236,7 @@ describe('the publisher has a subscription the subscriber does not know', () => 
     const world = createWorld({ initialCopy: false });
     await world.settle();
     const subscription = publisherSubscription(world);
-    world.publisherStore.subscriptions.set(subscription.id, {
-      ...subscription,
-      revision: subscription.revision + 1,
-      status: { kind: 'stopped', stoppedAt: world.clock.now(), lastError: 'refused' },
-    });
+    stopAtPublisher(world);
     await world.savePeople({ id: 'ana', name: 'Ana' });
     world.subscriberStore.subscriptions.clear();
     world.restartSubscriber({ initialCopy: false });
@@ -208,6 +244,100 @@ describe('the publisher has a subscription the subscriber does not know', () => 
     expect(localSubscriptionIds(world)).toEqual([subscription.id]);
     expect(publisherSubscription(world).status.kind).toBe('stopped');
     expect(appliedSubjects(world)).toEqual([]);
+  });
+});
+
+describe('the publisher has a stopped subscription the subscriber does not know, and it takes the copy', () => {
+  it('unsubscribes and subscribes again at once, to rebuild the copy', async () => {
+    const world = createWorld({ initialCopy: true });
+    await world.savePeople({ id: 'ana', name: 'Ana' });
+    await world.settle();
+    const firstId = world.subscriptionId();
+    stopAtPublisher(world);
+    world.subscriberStore.subscriptions.clear();
+    world.copy.byId.clear();
+    world.restartSubscriber({ initialCopy: true });
+    await world.settle();
+    expect(world.subscriptionId()).not.toBe(firstId);
+    expect(publisherSubscription(world).status.kind).toBe('active');
+    expect(world.copy.byId.has('ana')).toBe(true);
+  });
+});
+
+describe('refused, or no answer, when it only reacts', () => {
+  it('retries while the publisher does not answer, then activates without reading', async () => {
+    const world = createWorld({ initialCopy: false });
+    world.network.takeDown(PUBLISHER_URL);
+    await world.pass();
+    expect(world.subscriber.subscriber?.subscribingStates().get(PUBLISHER)).toMatchObject({
+      kind: 'pending',
+      attempts: 1,
+    });
+    world.network.bringUp(PUBLISHER_URL);
+    world.clock.advance(60_000);
+    await world.settle();
+    expect(world.subscriber.subscriber?.subscribingStates().get(PUBLISHER)?.kind).toBe(
+      'subscribed',
+    );
+    expect(publisherSubscription(world).status.kind).toBe('active');
+    expect(dumpsRead(world)).toBe(0);
+  });
+
+  it('retries while its own database fails to store it, then activates without reading', async () => {
+    const world = createWorld({ initialCopy: false });
+    world.subscriberStore.outage.start();
+    await world.subscriber.subscriber?.ensureSubscribed();
+    expect(world.subscriber.subscriber?.subscribingStates().get(PUBLISHER)).toMatchObject({
+      kind: 'pending',
+      attempts: 1,
+    });
+    expect(publisherSubscription(world).status.kind).toBe('initial-copy');
+    world.subscriberStore.outage.end();
+    world.clock.advance(60_000);
+    await world.settle();
+    expect(publisherSubscription(world).status.kind).toBe('active');
+    expect(localSubscriptionIds(world)).toEqual([world.subscriptionId()]);
+    expect(dumpsRead(world)).toBe(0);
+  });
+
+  it('reports a refusal once, and keeps retrying', async () => {
+    const world = createWorld({ initialCopy: false, allowList: {} });
+    await world.pass();
+    world.clock.advance(60_000);
+    await world.pass();
+    expect(world.subscriberReporter.kinds()).toEqual(['subscription-refused']);
+    expect(world.subscriber.subscriber?.subscribingStates().get(PUBLISHER)?.kind).toBe('pending');
+  });
+});
+
+describe('a pass that loses the lease, when it only reacts', () => {
+  // Once activated, delivery starts: a replace by an instance that lost the lease would
+  // wipe what the instance that holds it received.
+  it('stores nothing and activates nothing, without counting it as a failure', async () => {
+    const world = createWorld({ initialCopy: false });
+    (await world.subscriber.subscriber!.ensureSubscribed(leaseLostAfter(0)))._unsafeUnwrap();
+    expect(localSubscriptionIds(world)).toEqual([]);
+    expect(publisherSubscription(world).status.kind).toBe('initial-copy');
+    expect(world.subscriber.subscriber!.subscribingStates().get(PUBLISHER)).toMatchObject({
+      kind: 'pending',
+      attempts: 0,
+    });
+  });
+
+  it('does not activate when it loses the lease after storing the subscription', async () => {
+    const world = createWorld({ initialCopy: false });
+    (await world.subscriber.subscriber!.ensureSubscribed(leaseLostAfter(1)))._unsafeUnwrap();
+    expect(localSubscriptionIds(world)).toEqual([world.subscriptionId()]);
+    expect(publisherSubscription(world).status.kind).toBe('initial-copy');
+  });
+
+  it('does not take back a subscription it lost', async () => {
+    const world = createWorld({ initialCopy: false });
+    await world.settle();
+    world.subscriberStore.subscriptions.clear();
+    world.restartSubscriber({ initialCopy: false });
+    (await world.subscriber.subscriber!.ensureSubscribed(leaseLostAfter(0)))._unsafeUnwrap();
+    expect(localSubscriptionIds(world)).toEqual([]);
   });
 });
 

@@ -54,9 +54,10 @@ export type HandlerFailure =
 
 /**
  * A thin adapter: it translates the state into one entry point of the application's
- * business logic, which keeps the copy and applies the version rule — store only when
- * `subjectVersion` is greater than the one held. It must give the same result when the
- * same state arrives twice.
+ * business logic, which must give the same result when the same state arrives twice. One
+ * that keeps a copy applies the version rule — store only when `subjectVersion` is greater
+ * than the one held; one that reacts checks whether that fact already produced its effect,
+ * by `origin.source` and `origin.id` or by a key of its own domain.
  */
 export type EventHandler<Transaction, Data> = (
   state: ReceivedState<Data>,
@@ -86,10 +87,10 @@ export interface SubscriptionDeclaration<Transaction> {
   /**
    * Whether the subscription starts by reading the current state of every aggregate of its
    * types: `true` (the default) for one that keeps a copy, a projection; `false` for one
-   * that only reacts, which starts from the moment it is registered and never receives a
-   * state with `origin.kind === 'initial-copy'`. It decides how a subscription starts: one
-   * that is already active stays as it is, and taking a copy for it is unsubscribing and
-   * subscribing again.
+   * that only reacts, which starts from the moment it is registered and, from the deploy
+   * that declares it on, receives no state with `origin.kind === 'initial-copy'`. It
+   * decides how a subscription starts: one that is already active stays as it is, and
+   * taking a copy for it is unsubscribing and subscribing again.
    */
   readonly initialCopy?: boolean;
 }
@@ -144,7 +145,8 @@ export interface Subscriber {
   readonly application: string;
   /**
    * One pass over the declared subscriptions that are not yet confirmed: subscribe, take
-   * the initial copy when it is new and the declaration takes one, activate. The runner calls it until all are confirmed.
+   * the initial copy when it is new and the declaration takes one, activate. The runner
+   * calls it until all are confirmed.
    */
   ensureSubscribed(lease?: LeaseGuard): ResultAsync<void, StoreFailure>;
   subscribingStates(): ReadonlyMap<string, SubscribingState>;
@@ -348,6 +350,31 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
     );
   }
 
+  /** Fails with `lease-lost` once another instance holds the runner's lease. */
+  function ensureLeaseHeld(lease: LeaseGuard): ResultAsync<void, SubscribingFailure> {
+    return lease
+      .stillHeld()
+      .andThen((held) =>
+        held ? okAsync(undefined) : errAsync<void, SubscribingFailure>({ kind: 'lease-lost' }),
+      );
+  }
+
+  /**
+   * Stores the subscription the publisher answered with, replacing what this application had
+   * for that publisher, only while this instance still holds the lease: once delivery has
+   * started, a replace by an instance that lost it would wipe what the other one received.
+   */
+  function storeLocally(
+    id: string,
+    publisher: string,
+    types: readonly string[],
+    lease: LeaseGuard,
+  ): ResultAsync<void, SubscribingFailure> {
+    return ensureLeaseHeld(lease).andThen(() =>
+      store.replaceSubscription(newLocalSubscription(id, publisher, types)),
+    );
+  }
+
   function dumpType(
     publisher: string,
     subscriptionId: string,
@@ -355,11 +382,7 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
     cursor: string | null,
     lease: LeaseGuard,
   ): ResultAsync<void, SubscribingFailure> {
-    return lease
-      .stillHeld()
-      .andThen((held) =>
-        held ? okAsync(undefined) : errAsync<void, SubscribingFailure>({ kind: 'lease-lost' }),
-      )
+    return ensureLeaseHeld(lease)
       .andThen(() =>
         publisherClient.dumpPage(publisher, {
           subscriptionId,
@@ -405,7 +428,9 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
   ): ResultAsync<void, SubscribingFailure> {
     return takesInitialCopy(declaration)
       ? takeInitialCopy(declaration, subscriptionId, lease)
-      : publisherClient.activate(declaration.publisher, subscriptionId);
+      : ensureLeaseHeld(lease).andThen(() =>
+          publisherClient.activate(declaration.publisher, subscriptionId),
+        );
   }
 
   function newLocalSubscription(
@@ -440,12 +465,10 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
             const subscribed = { kind: 'subscribed' as const, id };
             switch (state) {
               case 'initial-copy': {
-                const prepared: ResultAsync<void, StoreFailure> =
+                const prepared: ResultAsync<void, SubscribingFailure> =
                   local?.id === id
                     ? okAsync(undefined)
-                    : store.replaceSubscription(
-                        newLocalSubscription(id, declaration.publisher, types),
-                      );
+                    : storeLocally(id, declaration.publisher, types, lease);
                 return prepared
                   .andThen(() => startDelivery(declaration, id, lease))
                   .map(() => subscribed);
@@ -458,9 +481,9 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
                 // subscribing again would drop what the publisher still has pending for
                 // it: it takes that subscription as its own and goes on from there.
                 if (!takesInitialCopy(declaration))
-                  return store
-                    .replaceSubscription(newLocalSubscription(id, declaration.publisher, types))
-                    .map(() => subscribed);
+                  return storeLocally(id, declaration.publisher, types, lease).map(
+                    () => subscribed,
+                  );
                 // One that keeps a copy rebuilds it: unsubscribe, and subscribe again at once.
                 return publisherClient
                   .unsubscribe(declaration.publisher, id)

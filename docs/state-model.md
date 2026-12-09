@@ -62,21 +62,30 @@ projection) or one that **only reacts** (`initialCopy: false`). The declaration 
 each start follows the one it is deployed with. The protocol and the publisher are the same for
 both.
 
-| The publisher answers ↓ / the declaration →                                                   | Takes the initial copy                                                                                | Only reacts                                                                                                                        |
-| --------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| Created, in initial copy                                                                      | Stored; reads the initial copy, then activates                                                        | Stored; activates without reading: receives what is recorded from the registration on                                              |
-| In initial copy, and the subscriber knows it (it stopped mid-way, or the declaration changed) | Reads the initial copy from the start — the version rule absorbs what was read before — and activates | Activates without reading what is left; what the copy had already handed over stays where the handler put it                       |
-| In initial copy, and the subscriber does not know it (it stopped before storing it)           | Stored; reads the initial copy, then activates                                                        | Stored; activates without reading                                                                                                  |
-| Active or stopped, and the subscriber knows it (a restart, the declaration changed or not)    | Confirmed; nothing read                                                                               | Confirmed; nothing read. A copy is taken only when a subscription starts: taking one for it is unsubscribing and subscribing again |
-| Active or stopped, and the subscriber does not know it (its database lost it)                 | Unsubscribes and subscribes again at once, to rebuild the copy; what was pending goes with it         | Takes it as its own, at the state it is in: what the publisher had pending for it is delivered, nothing skipped                    |
-| Refused, or no answer                                                                         | Retried, as «Who classifies a failure» says                                                           | The same                                                                                                                           |
+| The publisher answers ↓ / the declaration →                                                   | Takes the initial copy                                                                                | Only reacts                                                                                                                                                                                                      |
+| --------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Created, in initial copy                                                                      | Stored; reads the initial copy, then activates                                                        | Stored; activates without reading: receives what is recorded from the registration on                                                                                                                            |
+| In initial copy, and the subscriber knows it (it stopped mid-way, or the declaration changed) | Reads the initial copy from the start — the version rule absorbs what was read before — and activates | Activates without reading what is left; what the copy had already handed over stays where the handler put it                                                                                                     |
+| In initial copy, and the subscriber does not know it (it stopped before storing it)           | Stored; reads the initial copy, then activates                                                        | Stored; activates without reading                                                                                                                                                                                |
+| Active or stopped, and the subscriber knows it (a restart, the declaration changed or not)    | Confirmed; nothing read                                                                               | Confirmed; nothing read. A copy is taken only when a subscription starts: taking one for it is unsubscribing and subscribing again                                                                               |
+| Active or stopped, and the subscriber does not know it (its database lost it)                 | Unsubscribes and subscribes again at once, to rebuild the copy; what was pending goes with it         | Takes it as its own, at the state it is in: what the publisher had pending for it is delivered, nothing skipped from its accepted mark on; what the lost database had received and not processed is gone with it |
+| Refused, or no answer                                                                         | Retried, as «Who classifies a failure» says                                                           | The same                                                                                                                                                                                                         |
+
+«Does not know it» also covers a subscriber that has **another** subscription stored for that
+publisher — the publisher's was deleted, by hand or by unsubscribing there. Storing the new one
+replaces the old one with its inbox, in both columns, as it did before `initialCopy` existed:
+for a copy, the new initial copy and the version rule repair what is lost; for a reaction, what
+that inbox held unprocessed is not reacted to.
 
 Also refused at start, as a configuration error: an `initialCopy` that is neither `true` nor
 `false`.
 
-**Invariants.** A subscription that only reacts never reads the initial copy, so its handlers
-never receive a state whose `origin.kind` is `initial-copy`; it receives every event recorded
-from its registration on, as one that takes the copy does.
+**Invariants.** From the deploy that declares it on, a subscription that only reacts never
+reads the initial copy, so its handlers receive no state whose `origin.kind` is `initial-copy`;
+it receives every event recorded from its registration on, as one that takes the copy does.
+Storing the subscription and activating it happen only while the instance holds the runner's
+lease: a pass that has lost it stops there, without counting it as a failure, so an instance
+that lost the lease never replaces what the one that holds it is already receiving.
 
 ## A subscription's inbox, in its subscriber
 
