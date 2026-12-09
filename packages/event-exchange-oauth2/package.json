@@ -1,6 +1,6 @@
 {
   "name": "@code-sherpas/event-exchange-oauth2",
-  "version": "0.0.0",
+  "version": "1.0.0",
   "description": "Authentication between applications for @code-sherpas/event-exchange: OAuth 2.0 client credentials (RFC 6749) with a token shared, encrypted, by every instance, and JWT access tokens verified as RFC 9068 describes, discovered with RFC 8414. Comes with a preset for Auth0.",
   "license": "MIT",
   "repository": {
