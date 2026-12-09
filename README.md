@@ -83,10 +83,11 @@ their own that the examples import and do not show: `src/prisma.ts` (the `Prisma
 `src/environment.ts` (the environment, already validated, so every value is a string),
 `src/error-tracking.ts`, and the business logic each one calls.
 
-Every function of the library returns a `Result` or a `ResultAsync` from `neverthrow`,
-creating the exchange included: a misconfiguration is a value, and the application decides
-what to do with it. `tests/readme/readme-examples.test.ts` compiles every block of this file
-against the packages, so the examples cannot drift from the code.
+What can fail returns a `Result` or a `ResultAsync` from `neverthrow`, creating the exchange
+and its credentials included: a misconfiguration is a value, and the application decides what
+to do with it. `tests/readme/readme-examples.test.ts` compiles every TypeScript block of this
+file against the packages, so those examples cannot drift from the code; the JSON of «The
+routes» is checked by hand.
 
 ### Its database
 
@@ -142,21 +143,24 @@ function readUsersPage(page: {
   readonly cursor: string | null;
   readonly limit: number;
 }): ResultAsync<DumpPage, DumpReadFailure> {
-  return ResultAsync.fromPromise(
-    prisma.user.findMany({
-      where: page.cursor === null ? {} : { id: { gt: page.cursor } },
-      orderBy: { id: 'asc' },
-      take: page.limit,
-    }),
+  return ResultAsync.fromThrowable(
+    () =>
+      prisma.user.findMany({
+        where: page.cursor === null ? {} : { id: { gt: page.cursor } },
+        orderBy: { id: 'asc' },
+        take: page.limit,
+      }),
     (cause): DumpReadFailure => ({ kind: 'dump-read-failure', cause }),
-  ).map((users) => ({
-    items: users.map((user) => ({
-      subject: user.id,
-      subjectVersion: user.version,
-      data: { id: user.id, email: user.email },
-    })),
-    nextCursor: users.length < page.limit ? null : (users.at(-1)?.id ?? null),
-  }));
+  )().map(function toDumpPage(users): DumpPage {
+    return {
+      items: users.map((user) => ({
+        subject: user.id,
+        subjectVersion: user.version,
+        data: { id: user.id, email: user.email },
+      })),
+      nextCursor: users.length < page.limit ? null : (users.at(-1)?.id ?? null),
+    };
+  });
 }
 
 export function createIdentityEventExchange(): Result<
@@ -200,9 +204,15 @@ export function createIdentityEventExchange(): Result<
   );
 }
 
+/** An `Error` in a failure's cause would otherwise print as `{}`. */
+export function readableCause(_key: string, value: unknown): unknown {
+  if (value instanceof Error) return `${value.name}: ${value.message}`;
+  return typeof value === 'bigint' ? value.toString() : value;
+}
+
 /** A misconfiguration stops the application from starting, saying what is wrong. */
 export function failToStart(failure: unknown): never {
-  throw new Error(`event-exchange cannot start: ${JSON.stringify(failure)}`);
+  throw new Error(`event-exchange cannot start: ${JSON.stringify(failure, readableCause)}`);
 }
 
 export const exchange = createIdentityEventExchange().match((created) => created, failToStart);
@@ -212,7 +222,7 @@ export const publisher = exchange.publisher ?? failToStart('no publisher is conf
 
 `createClientCredentialsProvider` fails with `invalid-encryption-key` when the key is not 32
 bytes in base64; `createEventExchange` fails with `invalid-configuration` and the list of
-problems: a name that is not an application name, a type without its major version, an allow
+problems — for instance a name that is not an application name, a type without its major version, an allow
 list that gives a type nobody publishes.
 
 A `dump` reads the current state of every aggregate of its type, a page at a time, ordered by
@@ -355,8 +365,13 @@ export function createAlexandriaEventExchange(): Result<
   );
 }
 
+export function readableCause(_key: string, value: unknown): unknown {
+  if (value instanceof Error) return `${value.name}: ${value.message}`;
+  return typeof value === 'bigint' ? value.toString() : value;
+}
+
 export function failToStart(failure: unknown): never {
-  throw new Error(`event-exchange cannot start: ${JSON.stringify(failure)}`);
+  throw new Error(`event-exchange cannot start: ${JSON.stringify(failure, readableCause)}`);
 }
 
 export const exchange = createAlexandriaEventExchange().match((created) => created, failToStart);
@@ -413,7 +428,12 @@ import { exchange, failToStart } from './exchange.js';
 
 export async function startEventExchange(): Promise<void> {
   await exchange.start().match(() => undefined, failToStart);
-  process.on('SIGTERM', () => void exchange.stop());
+  process.once('SIGTERM', stopThenExit);
+}
+
+/** Stops the runners, then lets the signal end the process as it would have without this listener. */
+function stopThenExit(): void {
+  void exchange.stop().then(() => process.kill(process.pid, 'SIGTERM'));
 }
 ```
 
@@ -484,7 +504,8 @@ Answers 200:
 out of range), 400 `type-not-in-subscription`, 404 `subscription-not-found`, 403
 `not-your-subscription`, 403 `not-authorized` (the allow list no longer gives it every type it
 has) and 409 `not-in-initial-copy` (it is already active or stopped). 503 `dump-read-failure`
-when the publisher's `dump` fails, and 500 `invalid-dump-item` when what it read does not
+when the publisher's `dump` fails, and 500 `invalid-dump-item` when an item it read has an
+empty subject, a version that is not a positive integer, or data that does not
 satisfy the type's schema.
 
 **Activate** — on the publisher, `POST /v1/subscriptions/{id}/activate`, no body, once the
