@@ -427,6 +427,18 @@ last error, reported and shown by `status`. Once the subscriber has raised it, r
 queue in the publisher (`resume <subscription-id>`); nothing is skipped meanwhile. A value that
 is not a positive whole number makes `createEventExchange` fail with `invalid-configuration`.
 
+The publisher receives that 413 because of how `nodeListener` answers it. A publisher, like
+`fetch`, sends the whole body before it reads the answer, and closing a connection while a body
+is still arriving resets it: the publisher would see a broken connection — transient, retried
+for hours — instead of the 413. So when a route answers before reading the whole body,
+`nodeListener` lets the rest arrive and drops it, keeping none of it, and only then sends the
+answer, with `Connection: close`. It lets at most four times `maxRequestBodyBytes` arrive in
+all, and never less than 64 MiB (`DEFAULT_MAX_DISCARDED_BODY_BYTES`, what `toNodeListener` lets
+arrive on its own): about half a second at 1 Gbit/s, five at 100 Mbit/s. A larger body is not
+read to its end: the answer goes at once and the connection is closed behind it, so its sender
+may see the connection broken instead of the 413. With `handleRequest`, the server that hands
+it the `Request` — Next.js, a platform — decides what happens to a body left unread.
+
 #### Reacting, without a copy
 
 A subscription serves to keep a copy of the publisher's data — a projection — or to react, doing
