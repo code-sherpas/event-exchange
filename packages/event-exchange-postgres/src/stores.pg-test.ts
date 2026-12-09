@@ -257,6 +257,29 @@ describe('the publisher subscriptions', () => {
     const counted = (await store.countEventsAfter(1, ['person.changed.v1']))._unsafeUnwrap();
     expect(counted).toEqual({ count: 1, oldest: new Date('2026-12-08T10:00:00.123Z') });
   });
+
+  it('keeps an event that one subscription of its type accepted and another has not', async () => {
+    const store = publisherStore();
+    await db.database.transaction((client: PoolClient) =>
+      store.appendEvents(client, [event('ana'), event('bea')]).match(
+        () => undefined,
+        (failure) => Promise.reject(failure),
+      ),
+    );
+    await store.insertSubscription(subscription({ acceptedUpTo: 2 }));
+    await store.insertSubscription(
+      subscription({
+        subscriber: 'library-worker',
+        deliveryUrl: 'https://library.test/v1/deliveries',
+        acceptedUpTo: 1,
+      }),
+    );
+    const deleted = await store.deleteDeliveredEventsRecordedBefore(
+      new Date('2026-12-09T00:00:00.000Z'),
+    );
+    expect(deleted._unsafeUnwrap()).toBe(1);
+    expect(await positions()).toEqual([2]);
+  });
 });
 
 describe('the subscriber store', () => {

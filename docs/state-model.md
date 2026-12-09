@@ -222,7 +222,7 @@ processing an event and deleting it from the inbox commit together; nothing is e
 
 The retention is the publisher's `retentionMs`, counted from when the event was recorded: a
 positive whole number of milliseconds, 30 days (`DEFAULT_RETENTION_MS`) when left out, at most
-`MAX_RETENTION_MS` (3,650 days, a technical bound so the cutoff is always a valid date); anything
+`MAX_RETENTION_MS` (719,162 days, a technical bound so the cutoff is always a valid date); anything
 else is refused at start, as a configuration error. The daily job can keep an event up to a day
 past it. It is how long the content of an event a subscriber discarded — with an inbox lost when
 its subscription was replaced or unsubscribed — can still be recovered from the publisher's log,

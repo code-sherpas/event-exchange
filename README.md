@@ -52,7 +52,7 @@ runner ── POST {subscriber}/v1/deliveries  ─────────▶   
 - **One runner** per application at a time, chosen by a lease in the database, looks for work
   about every second and wakes up at once when its own instance records or receives. A long
   pass renews the lease between batches and pages, and stops as soon as it has lost it.
-- **Retention**: the publisher keeps an event accepted by every subscriber of its type for 30
+- **Retention**: the publisher keeps an event accepted by every subscription of its type for 30
   days from when it was recorded, or the `retentionMs` it is given, and deletes it once a day
   after that; an event some subscriber has not accepted stays, however long it takes. The
   subscriber deletes what it processed.
@@ -244,7 +244,7 @@ yet is never deleted, however old. That period is two things at once:
   it. There is no business maximum: raising `retentionMs` keeps that personal data longer, and
   the daily job can add up to a day to whatever is chosen.
 
-A value that is not a positive whole number of milliseconds up to `MAX_RETENTION_MS` — 3,650
+A value that is not a positive whole number of milliseconds up to `MAX_RETENTION_MS` — 719,162
 days, a technical bound that keeps the cutoff a valid date, not a business one — makes
 `createEventExchange` fail with `invalid-configuration`.
 
