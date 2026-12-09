@@ -1,6 +1,6 @@
 {
   "name": "@code-sherpas/event-exchange",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Events between the applications of an organization, without a broker: record them in the same transaction as the change, deliver them in order, and keep a copy that converges. Storage, authentication and alerts are plugged in.",
   "license": "MIT",
   "repository": {
