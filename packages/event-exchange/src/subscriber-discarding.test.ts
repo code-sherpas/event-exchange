@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import type { LoggedEvent } from './events.js';
 import type { DiscardedEvent, ReportedFailure } from './ports.js';
+import { MAX_DISCARDED_EVENTS_REPORTED } from './subscriber.js';
 import {
   PERSON_CHANGED,
   PERSON_DELETED,
@@ -148,6 +150,7 @@ describe('a subscription replaced by another one for its publisher', () => {
                 cause: { kind: 'replaced', by: newId },
                 count: 2,
                 events: held,
+                truncated: false,
               },
             ],
       );
@@ -179,6 +182,7 @@ describe('a subscription replaced by another one for its publisher', () => {
         cause: { kind: 'replaced', by: world.subscriptionId() },
         count: 2,
         events: held,
+        truncated: false,
       },
     ]);
   });
@@ -272,6 +276,7 @@ describe('a subscription unsubscribed', () => {
           cause: { kind: 'unsubscribed' },
           count: 2,
           events: held,
+          truncated: false,
         },
       ]);
     },
@@ -307,4 +312,48 @@ describe('a subscription unsubscribed', () => {
     ).toMatchObject({ exitCode: 1 });
     expect(discardReports(world)).toEqual([]);
   });
+
+  it.each([
+    { held: MAX_DISCARDED_EVENTS_REPORTED, named: MAX_DISCARDED_EVENTS_REPORTED, truncated: false },
+    {
+      held: MAX_DISCARDED_EVENTS_REPORTED + 1,
+      named: MAX_DISCARDED_EVENTS_REPORTED,
+      truncated: true,
+    },
+  ])(
+    'names at most the first $named of $held events in order, with the whole count, truncated $truncated',
+    async ({ held, named, truncated }) => {
+      const world = await subscribedWith('empty', 'only reacts');
+      const id = world.subscriptionId();
+      const received = Array.from({ length: held }, (_, index) => receivedEvent(index + 1));
+      (await world.subscriberStore.receiveEvents(id, received))._unsafeUnwrap();
+
+      expect(await world.subscriber.commandLine(['unsubscribe', id])).toMatchObject({
+        exitCode: 0,
+      });
+
+      const [report] = discardReports(world);
+      expect(report).toMatchObject({ subscriptionId: id, count: held, truncated });
+      const events = report?.kind === 'unprocessed-events-discarded' ? report.events : [];
+      expect(events.map((event) => event.position)).toEqual(
+        received.slice(0, named).map((event) => event.position),
+      );
+      expect(world.subscriberStore.inboxes.has(id)).toBe(false);
+    },
+  );
 });
+
+/** An event of the publisher's, received and never processed, at `position`. */
+function receivedEvent(position: number): LoggedEvent {
+  return {
+    id: `0b6f8f4e-3c1d-4a2b-9e7f-${String(position).padStart(12, '0')}`,
+    source: PUBLISHER,
+    type: PERSON_CHANGED,
+    subject: `person-${position}`,
+    subjectVersion: 1,
+    time: new Date('2026-12-09T10:00:00.000Z'),
+    position,
+    traceparent: '00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01',
+    data: { id: `person-${position}`, name: 'Someone' },
+  };
+}

@@ -21,6 +21,7 @@ export {
   type SubscribeRefusal,
 } from './publisher.js';
 export {
+  MAX_DISCARDED_EVENTS_REPORTED,
   createSubscriber,
   handle,
   type EventHandler,

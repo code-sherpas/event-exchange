@@ -194,9 +194,15 @@ export type ReportedFailure =
       readonly subscriptionId: string;
       readonly publisher: string;
       readonly cause: DiscardCause;
+      /** How many events were discarded: always the whole number, even when `events` is cut. */
       readonly count: number;
-      /** In order of position. */
+      /**
+       * The first of them in order of position, at most `MAX_DISCARDED_EVENTS_REPORTED`, so the
+       * report fits what an error tracker keeps.
+       */
       readonly events: readonly DiscardedEvent[];
+      /** Whether `events` names fewer than `count`: the rest were discarded unnamed. */
+      readonly truncated: boolean;
     };
 
 /** Why a subscription's inbox was discarded. */
