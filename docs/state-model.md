@@ -4,8 +4,8 @@ The transition tables and the outcomes of every operation of the library, as
 [Exhaustive State Coverage](https://github.com/code-sherpas/software-development-standards/blob/main/exhaustive-state-coverage.md)
 asks. The types that implement them are in `packages/event-exchange/src/subscriptions.ts`;
 each cell has its test, named after it, in `publisher-subscription.test.ts`,
-`subscriber-subscribing.test.ts` and `subscriber-inbox.test.ts`, and each outcome in
-`outcomes.test.ts`.
+`subscriber-subscribing.test.ts`, `subscriber-discarding.test.ts` and
+`subscriber-inbox.test.ts`, and each outcome in `outcomes.test.ts`.
 
 **Alerts.** Where a cell says _reported_, the library reports to the application's error
 tracking through its `FailureReporter`. Opening and resolving an alert for those cells is not
@@ -116,7 +116,8 @@ both.
 publisher — the publisher's was deleted, by hand or by unsubscribing there. Storing the new one
 replaces the old one with its inbox, in both columns, as it did before `initialCopy` existed:
 for a copy, the new initial copy and the version rule repair what is lost; for a reaction, what
-that inbox held unprocessed is not reacted to.
+that inbox held unprocessed is not reacted to. In both, what it held is reported before it is
+gone, as «Replacing or unsubscribing a subscription with its inbox» says.
 
 Also refused at start, as a configuration error: an `initialCopy` that is neither `true` nor
 `false`.
@@ -127,6 +128,34 @@ it receives every event recorded from its registration on, as one that takes the
 Storing the subscription and activating it happen only while the instance holds the runner's
 lease: a pass that has lost it stops there, without counting it as a failure, so an instance
 that lost the lease never replaces what the one that holds it is already receiving.
+
+## Replacing or unsubscribing a subscription with its inbox, in its subscriber
+
+Decided by David on 2026-12-09: report, then discard. A subscription that is replaced — another
+one for its publisher is stored in its place, at start — or unsubscribed takes its inbox with it.
+What that inbox had received and not processed is reported once to the application's
+`FailureReporter`, as `unprocessed-events-discarded`, with how many events and which: each one's
+publisher, type, id, subject and position, in order of position, never its data. Then it is
+gone. Those events are neither processed first nor kept, and the replacement is not refused.
+
+| Its inbox ↓ / what happens →        | Replaced by another subscription for its publisher                                                     | Unsubscribed (from the command line, or `unsubscribe`)                                                                                                       |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Empty                               | Replaced; nothing reported                                                                             | Deleted; nothing reported                                                                                                                                    |
+| With events not processed (running) | Replaced; reported (`unprocessed-events-discarded`, `cause: replaced`, by the new one's id); discarded | Deleted; reported (`unprocessed-events-discarded`, `cause: unsubscribed`); discarded                                                                         |
+| With events not processed (stopped) | The same                                                                                               | The same                                                                                                                                                     |
+| Its database fails                  | Nothing replaced, nothing reported; retried at the next pass, as «Who classifies a failure» says       | Nothing deleted here, nothing reported; refused with the reason, exit 1. The publisher's side is already gone: running it again deletes it here, and reports |
+| The publisher does not answer       | Nothing replaced, nothing reported: subscribing is retried                                             | Nothing deleted, nothing reported; refused with the reason, exit 1                                                                                           |
+
+**It opens no alert.** An alert is for a flow that needs a person and resolves itself when its
+condition clears; here nothing is left stuck: the subscription that replaced it, or none, goes on
+as the tables above say. The report is the only trace of what was lost: a reaction whose effect
+must still happen is repaired by hand, from the events it names, in the application's own
+domain.
+
+**Invariants.** What is reported is exactly what was deleted: reading the inbox and deleting it
+happen in one transaction that holds the subscription's row, as receiving does, so nothing
+arrives in between, and an event being processed at that moment is waited for and, once
+processed, not reported. The report is made only after that transaction commits.
 
 ## A subscription's inbox, in its subscriber
 
@@ -185,7 +214,9 @@ processing an event and deleting it from the inbox commit together; nothing is e
 - **Subscribe**: created (201); already existed (200); refused for an invalid request — no
   types, a delivery URL that is not HTTPS (400) — not authorized (403), unknown type (400) or
   different types (409); the publisher not answering (transient, retried).
-- **Unsubscribe**: deleted (204); refused as not found (404) or not yours (403).
+- **Unsubscribe**: deleted (204); refused as not found (404) or not yours (403). From the
+  subscriber, its own copy is deleted with its inbox, and what that inbox held unprocessed is
+  reported (`unprocessed-events-discarded`).
 - **Initial copy, a page**: served; refused as not found (404), not yours (403), no longer
   authorized (403), not in initial copy (409), a type outside the subscription (400), an invalid
   request — no type, a limit outside 1 to 500 (400); the publisher's read failing (503); an item

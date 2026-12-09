@@ -692,7 +692,8 @@ event-exchange unsubscribe <subscription-id>
 It exits with 0 when the command did what it says; 1 when it was refused, or the database or
 the publisher did not answer; and 2, with the usage, for a command it does not know or one
 without its subscription id. Unsubscribing from the
-subscriber also unsubscribes at the publisher. A subscription declared in code is requested
+subscriber also unsubscribes at the publisher, and discards what its inbox had not processed,
+reporting it (see «What is reported»). A subscription declared in code is requested
 again at the next start, so unsubscribing and restarting rebuilds the copy.
 
 ### What is reported
@@ -707,6 +708,14 @@ hour, and a request `nodeListener` could not answer because of a defect — the 
 rejecting, or a `Request` it could not build — (`request-failed`, a 500, with the method, the path
 and what was thrown, never the body). A retry that recovers is never reported, nor a request
 refused for the caller's own mistake.
+
+It also reports, as `unprocessed-events-discarded`, the events a subscription had received and
+not processed when it is unsubscribed, or replaced at start by another subscription for the same
+publisher — the publisher had lost its side, for instance. They are discarded with it: the report
+says how many and which — each one's publisher, type, id, subject and position, never its data —
+and is the only trace of them. A copy repairs itself from its new initial copy; for a reaction,
+an effect that must still happen is yours to repair, from the events it names. An empty inbox
+reports nothing, and nothing opens an alert: nothing is left stuck for a person to resume.
 
 Your reporter cannot stop the library: if it throws, or is `async` and rejects, deliveries and
 processing go on as if it had reported, and the failure it could not report is written to

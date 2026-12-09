@@ -265,7 +265,7 @@ describe('subscribing', () => {
     expect(await school.copy()).toEqual([{ id: 'ana', name: 'Ana', version: 1 }]);
   });
 
-  it('unsubscribes from the subscriber, with everything pending, on both sides', async () => {
+  it('unsubscribes from the subscriber, with everything pending, on both sides, reporting what its inbox discarded', async () => {
     const publisher = await people();
     const school = await copier(publisher);
     await settle(school, publisher);
@@ -273,7 +273,27 @@ describe('subscribing', () => {
     await publisher.tick();
     const id = (await school.db.pool.query('select id from event_exchange.subscriber_subscription'))
       .rows[0].id;
+    const { rows: received } = await school.db.pool.query(
+      'select source, type, id, subject, position from event_exchange.received_event order by position',
+    );
+    expect(received.length).toBeGreaterThan(0);
     expect(await school.exchange.commandLine(['unsubscribe', id])).toMatchObject({ exitCode: 0 });
+    expect(school.reporter.reported).toEqual([
+      {
+        kind: 'unprocessed-events-discarded',
+        subscriptionId: id,
+        publisher: PEOPLE,
+        cause: { kind: 'unsubscribed' },
+        count: received.length,
+        events: received.map((row) => ({
+          publisher: row.source,
+          type: row.type,
+          id: row.id,
+          subject: row.subject,
+          position: Number(row.position),
+        })),
+      },
+    ]);
     for (const [application, table] of [
       [school, 'subscriber_subscription'],
       [school, 'received_event'],

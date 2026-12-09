@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { randomUUID } from 'node:crypto';
-import { errAsync } from 'neverthrow';
+import { ResultAsync, errAsync } from 'neverthrow';
 import type { PoolClient } from 'pg';
 import type {
   EventToAppend,
@@ -370,12 +370,143 @@ describe('the subscriber store', () => {
     });
   });
 
-  it('deletes the inbox with the subscription', async () => {
-    const { store, id } = await withSubscription();
-    await store.receiveEvents(id, [received(1)]);
-    expect((await store.deleteSubscription(id))._unsafeUnwrap()).toBe('deleted');
+  function discarded(...positionsHeld: number[]) {
+    return positionsHeld.map((position) => {
+      const { type, subject } = received(position);
+      return { publisher: PUBLISHER, type, id: expect.any(String), subject, position } as const;
+    });
+  }
+
+  async function inboxRows(): Promise<number> {
     const left = await db.pool.query('select count(*) from event_exchange.received_event');
-    expect(Number(left.rows[0].count)).toBe(0);
+    return Number(left.rows[0].count);
+  }
+
+  it('deletes the inbox with the subscription, returning what it held in order of position', async () => {
+    const { store, id } = await withSubscription();
+    const batch = [received(1), received(2)];
+    await store.receiveEvents(id, batch);
+    expect((await store.deleteSubscription(id))._unsafeUnwrap()).toEqual({
+      kind: 'deleted',
+      discarded: batch.map(({ id: eventId, type, subject, position }) => ({
+        publisher: PUBLISHER,
+        type,
+        id: eventId,
+        subject,
+        position,
+      })),
+    });
+    expect(await inboxRows()).toBe(0);
+    expect((await store.findSubscriptionById(id))._unsafeUnwrap()).toBeUndefined();
+  });
+
+  it('deletes a subscription with an empty inbox, returning nothing discarded', async () => {
+    const { store, id } = await withSubscription();
+    expect((await store.deleteSubscription(id))._unsafeUnwrap()).toEqual({
+      kind: 'deleted',
+      discarded: [],
+    });
+  });
+
+  it('answers that a subscription it does not have is not found, when deleting it', async () => {
+    const store = createPostgresSubscriberStore(db.database);
+    expect((await store.deleteSubscription(randomUUID()))._unsafeUnwrap()).toEqual({
+      kind: 'not-found',
+    });
+  });
+
+  it('replaces the subscription for the publisher with its inbox, returning what it held', async () => {
+    const { store, id } = await withSubscription();
+    await store.receiveEvents(id, [received(3), received(4)]);
+    const other = await store.replaceSubscription({
+      id: randomUUID(),
+      publisher: 'billing-web-service',
+      types: ['invoice.issued.v1'],
+      lastReceivedPosition: 0,
+      revision: 1,
+      processing: { kind: 'running', health: { kind: 'healthy' } },
+    });
+    expect(other._unsafeUnwrap()).toEqual({ kind: 'inserted' });
+    const newId = randomUUID();
+    const replaced = await store.replaceSubscription({
+      id: newId,
+      publisher: PUBLISHER,
+      types: ['person.changed.v1'],
+      lastReceivedPosition: 0,
+      revision: 1,
+      processing: { kind: 'running', health: { kind: 'healthy' } },
+    });
+    expect(replaced._unsafeUnwrap()).toEqual({
+      kind: 'replaced',
+      replacedId: id,
+      discarded: discarded(3, 4),
+    });
+    expect(await inboxRows()).toBe(0);
+    expect((await store.findSubscriptionByPublisher(PUBLISHER))._unsafeUnwrap()?.id).toBe(newId);
+    expect(
+      (await store.findSubscriptionByPublisher('billing-web-service'))._unsafeUnwrap(),
+    ).toBeDefined();
+  });
+
+  /** Resolves once another connection is blocked on a lock: the race the test needs is on. */
+  async function untilAQueryWaitsForALock(): Promise<void> {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const waiting = await db.pool.query(
+        "select count(*) from pg_stat_activity where wait_event_type = 'Lock' and datname = current_database()",
+      );
+      if (Number(waiting.rows[0].count) > 0) return;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    throw new Error('no query ever waited for a lock');
+  }
+
+  it('does not return as discarded an event processed while it was being deleted', async () => {
+    const { store, id } = await withSubscription();
+    await store.receiveEvents(id, [received(1), received(2)]);
+    let finishProcessing: () => void = () => undefined;
+    const handlerRunning = new Promise<void>((resolve) => {
+      finishProcessing = resolve;
+    });
+    let processingStarted: () => void = () => undefined;
+    const started = new Promise<void>((resolve) => {
+      processingStarted = resolve;
+    });
+    const processing = store.transaction((client) =>
+      store.oldestInboxEvent(client, id).andThen((oldest) => {
+        processingStarted();
+        return ResultAsync.fromSafePromise(handlerRunning).andThen(() =>
+          store.deleteInboxEvent(client, id, oldest!.position),
+        );
+      }),
+    );
+    await started;
+    const deleting = store.deleteSubscription(id);
+    await untilAQueryWaitsForALock();
+    finishProcessing();
+    (await processing)._unsafeUnwrap();
+    expect((await deleting)._unsafeUnwrap()).toEqual({
+      kind: 'deleted',
+      discarded: discarded(2),
+    });
+  });
+
+  it('returns as discarded every event a racing delivery stored, or the delivery finds it gone', async () => {
+    const { store, id } = await withSubscription();
+    const [delivered, deleted] = await Promise.all([
+      store.receiveEvents(id, [received(1), received(2)]),
+      store.deleteSubscription(id),
+    ]);
+    const outcome = deleted._unsafeUnwrap();
+    if (outcome.kind !== 'deleted') throw new Error('it was there to delete');
+    switch (delivered._unsafeUnwrap().kind) {
+      case 'received':
+        expect(outcome.discarded).toEqual(discarded(1, 2));
+        break;
+      case 'unknown-subscription':
+        expect(outcome.discarded).toEqual([]);
+        break;
+    }
+    expect(await inboxRows()).toBe(0);
   });
 });
 

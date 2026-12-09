@@ -1,6 +1,7 @@
 import { ResultAsync, errAsync, okAsync } from 'neverthrow';
 import type { LoggedEvent } from '../events.js';
 import type {
+  DiscardedEvent,
   EventToAppend,
   InboxSummary,
   LeaseStore,
@@ -17,6 +18,20 @@ import type { PublisherSubscription, SubscriberSubscription } from '../subscript
  * transactions that commit or roll back, positions that may leave gaps — but nothing
  * about concurrency between processes.
  */
+
+function byPosition(a: LoggedEvent, b: LoggedEvent): number {
+  return a.position - b.position;
+}
+
+function toDiscardedEvent(event: LoggedEvent): DiscardedEvent {
+  return {
+    publisher: event.source,
+    type: event.type,
+    id: event.id,
+    subject: event.subject,
+    position: event.position,
+  };
+}
 
 /** A transaction: what it would write is applied only when it commits. */
 export class MemoryTransaction {
@@ -203,15 +218,34 @@ export class MemorySubscriberStore implements SubscriberStore<MemoryTransaction>
   }
 
   replaceSubscription(subscription: SubscriberSubscription) {
-    return this.outage.guard('replace a subscription', () => {
-      for (const [id, existing] of this.subscriptions)
-        if (existing.publisher === subscription.publisher) {
-          this.subscriptions.delete(id);
-          this.inboxes.delete(id);
-        }
-      this.subscriptions.set(subscription.id, subscription);
-      this.inboxes.set(subscription.id, []);
-    });
+    return this.outage.guard(
+      'replace a subscription',
+      ():
+        | { readonly kind: 'inserted' }
+        | {
+            readonly kind: 'replaced';
+            readonly replacedId: string;
+            readonly discarded: readonly DiscardedEvent[];
+          } => {
+        const replaced = [...this.subscriptions.values()].find(
+          (existing) => existing.publisher === subscription.publisher,
+        );
+        const discarded = replaced === undefined ? [] : this.removeWithInbox(replaced.id);
+        this.subscriptions.set(subscription.id, subscription);
+        this.inboxes.set(subscription.id, []);
+        return replaced === undefined
+          ? { kind: 'inserted' }
+          : { kind: 'replaced', replacedId: replaced.id, discarded };
+      },
+    );
+  }
+
+  /** Deletes the subscription and its inbox, returning what the inbox held. */
+  private removeWithInbox(id: string): readonly DiscardedEvent[] {
+    const inbox = this.inboxes.get(id) ?? [];
+    this.inboxes.delete(id);
+    this.subscriptions.delete(id);
+    return [...inbox].sort(byPosition).map(toDiscardedEvent);
   }
 
   saveSubscription(subscription: SubscriberSubscription) {
@@ -229,10 +263,15 @@ export class MemorySubscriberStore implements SubscriberStore<MemoryTransaction>
   }
 
   deleteSubscription(id: string) {
-    return this.outage.guard('delete a subscription', () => {
-      this.inboxes.delete(id);
-      return this.subscriptions.delete(id) ? ('deleted' as const) : ('not-found' as const);
-    });
+    return this.outage.guard(
+      'delete a subscription',
+      ():
+        | { readonly kind: 'deleted'; readonly discarded: readonly DiscardedEvent[] }
+        | { readonly kind: 'not-found' } =>
+        this.subscriptions.has(id)
+          ? { kind: 'deleted', discarded: this.removeWithInbox(id) }
+          : { kind: 'not-found' },
+    );
   }
 
   receiveEvents(subscriptionId: string, events: readonly LoggedEvent[]) {
