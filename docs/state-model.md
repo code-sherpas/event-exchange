@@ -161,7 +161,7 @@ above say, and nothing the library holds stays wrong. The report is the only tra
 lost. A reaction whose effect must still happen is repaired by hand, in the application's own
 domain, from the events it names. Their data is no longer in the subscriber; the publisher keeps
 an event in its log until every subscription of its type has accepted it and it is older than the
-publisher's retention (30 days by default), so for at most about that long it can still be read
+publisher's retention (`retentionMs`, 30 days by default), so for at most about that long it can still be read
 there.
 
 **Invariants.** What is reported is exactly what was deleted: reading the inbox and deleting it

@@ -711,14 +711,15 @@ refused for the caller's own mistake.
 
 It also reports, as `unprocessed-events-discarded`, the events a subscription had received and
 not processed when it is unsubscribed, or replaced at start by another subscription for the same
-publisher — the publisher had lost its side, for instance. They are discarded with it: the report
-says how many (`count`) and which — each one's publisher, type, id, subject and position, never
-its data; the first `MAX_DISCARDED_EVENTS_REPORTED` (1,000) in order of position, with
-`truncated: true` when there were more — and is the only trace of them. A copy repairs itself from its new initial copy; for a reaction,
-an effect that must still happen is yours to repair, from the events it names: their data is
-gone from the subscriber, and the publisher's log keeps it only until the event is older than
-the publisher's retention (30 days by default) and every subscription of its type has accepted it. An empty inbox reports nothing. It opens no
-alert: there is no condition that could clear, so an alert could never resolve itself.
+publisher — the publisher had lost its side, for instance. They are discarded with it: the
+report says how many (`count`) and which — each one's publisher, type, id, subject and position,
+never its data; the first `MAX_DISCARDED_EVENTS_REPORTED` (1,000) in order of position, with
+`truncated: true` when there were more — and is the only trace of them. A copy repairs itself
+from its new initial copy; for a reaction, an effect that must still happen is yours to repair,
+from the events it names: their data is gone from the subscriber, and the publisher's log keeps
+it only until the event is older than the publisher's retention (`retentionMs`, 30 days by
+default) and every subscription of its type has accepted it. An empty inbox reports nothing. It
+opens no alert: there is no condition that could clear, so an alert could never resolve itself.
 
 Your reporter cannot stop the library: if it throws, or is `async` and rejects, deliveries and
 processing go on as if it had reported, and the failure it could not report is written to
