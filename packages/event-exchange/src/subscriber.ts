@@ -13,7 +13,13 @@ import type {
   StoreFailure,
   SubscriberStore,
 } from './ports.js';
-import { validateAgainstSchema, type SchemaViolation, type StandardSchemaV1 } from './schema.js';
+import {
+  describeSchemaViolation,
+  validateAgainstSchema,
+  type SchemaViolation,
+  type SchemaViolationWhere,
+  type StandardSchemaV1,
+} from './schema.js';
 import {
   LONG_FAILURE_MS,
   afterFailure,
@@ -123,7 +129,9 @@ export type ReceiveRefusal =
   | {
       readonly kind: 'event-does-not-satisfy-schema';
       readonly position: number;
-      readonly issues: readonly string[];
+      readonly type: string;
+      /** The fields that fail, never what the validator said: this goes back to the publisher. */
+      readonly where: SchemaViolationWhere;
     };
 
 export interface SubscriberSubscriptionReport {
@@ -236,7 +244,7 @@ function describe(failure: SubscribingFailure | ProcessingFailure): string {
     case 'store-failure':
       return `the store failed to ${failure.operation}: ${String(failure.cause)}`;
     case 'schema-violation':
-      return `${failure.type} does not satisfy its schema: ${failure.issues.join('; ')}`;
+      return describeSchemaViolation(failure.type, failure.where);
     case 'transient':
     case 'permanent':
     case 'unexpected':
@@ -704,7 +712,8 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
       .mapErr((violation) => ({
         kind: 'event-does-not-satisfy-schema' as const,
         position: event.position,
-        issues: violation.issues,
+        type: event.type,
+        where: violation.where,
       }));
   }
 

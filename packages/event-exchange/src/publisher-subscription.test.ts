@@ -160,27 +160,25 @@ describe('asking for the initial copy when an item of the dump is not valid', ()
   }
 
   it.each([
-    [
-      'with no subject',
-      { person: { id: '', name: 'Ana' }, version: 1 },
-      { kind: 'no-subject' },
-      'empty subject',
-    ],
+    ['with no subject', { person: { id: '', name: 'Ana' }, version: 1 }, { kind: 'no-subject' }],
     [
       'with no positive version',
       { person: { id: 'ana', name: 'Ana' }, version: 0 },
       { kind: 'no-positive-version', subject: 'ana' },
-      'subject ana has no positive version',
     ],
     [
       'whose data does not satisfy its schema',
       { person: { id: 'ana', name: ['Ana Secret'] }, version: 3 },
-      { kind: 'does-not-satisfy-schema', subject: 'ana', subjectVersion: 3 },
-      expect.stringMatching(/^subject ana: name: /),
+      {
+        kind: 'does-not-satisfy-schema',
+        subject: 'ana',
+        subjectVersion: 3,
+        where: { kind: 'paths', paths: ['name'] },
+      },
     ],
   ])(
     'refuses the page and reports an item %s once, naming it without its content',
-    async (_, corrupted, item, problem) => {
+    async (_, corrupted, item) => {
       const world = await arrange('initial-copy');
       world.people.corrupt(corrupted);
       const before = stored(world);
@@ -191,7 +189,6 @@ describe('asking for the initial copy when an item of the dump is not valid', ()
         kind: 'invalid-dump-item',
         type: PERSON_CHANGED,
         item,
-        problem,
       });
       expect(world.publisherReporter.reported).toEqual([
         {

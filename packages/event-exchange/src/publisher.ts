@@ -126,10 +126,11 @@ export type DumpFailure =
   | {
       readonly kind: 'invalid-dump-item';
       readonly type: string;
-      /** Which aggregate and which rule, without its content: what the publisher reports. */
+      /**
+       * Which aggregate and which rule, without its content nor what the validator said: what
+       * the publisher reports, and all the subscriber is told.
+       */
       readonly item: InvalidDumpItem;
-      /** What the subscriber is told, with the schema's issues. */
-      readonly problem: string;
     };
 
 export type ActivateRefusal =
@@ -428,14 +429,12 @@ function buildPublisher<Transaction>(config: PublisherConfig<Transaction>): Publ
         kind: 'invalid-dump-item',
         type: declared.type,
         item: { kind: 'no-subject' },
-        problem: 'empty subject',
       });
     if (!Number.isSafeInteger(item.subjectVersion) || item.subjectVersion < 1)
       return errAsync({
         kind: 'invalid-dump-item',
         type: declared.type,
         item: { kind: 'no-positive-version', subject: item.subject },
-        problem: `subject ${item.subject} has no positive version`,
       });
     return validateAgainstSchema(declared.type, declared.schema, item.data)
       .map(() => item)
@@ -447,8 +446,8 @@ function buildPublisher<Transaction>(config: PublisherConfig<Transaction>): Publ
             kind: 'does-not-satisfy-schema',
             subject: item.subject,
             subjectVersion: item.subjectVersion,
+            where: violation.where,
           },
-          problem: `subject ${item.subject}: ${violation.issues.join('; ')}`,
         };
       });
   }

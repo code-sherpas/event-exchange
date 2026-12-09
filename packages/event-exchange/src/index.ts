@@ -68,7 +68,12 @@ export {
   type LoggedEvent,
 } from './events.js';
 export { isApplicationName, isEventTypeName, isUuidV4 } from './names.js';
-export { validateAgainstSchema, type SchemaViolation, type StandardSchemaV1 } from './schema.js';
+export {
+  validateAgainstSchema,
+  type SchemaViolation,
+  type SchemaViolationWhere,
+  type StandardSchemaV1,
+} from './schema.js';
 export {
   LONG_FAILURE_MS,
   PERMANENT_WAITS_MS,
