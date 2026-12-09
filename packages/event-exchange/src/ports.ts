@@ -183,6 +183,11 @@ export type ReportedFailure =
       readonly cause: unknown;
     };
 
+/**
+ * The application's error tracking. It may be `async`; the library does not wait for it. A
+ * reporter that throws, or rejects, stops nothing: the failure, and what it threw, go to
+ * standard error instead.
+ */
 export interface FailureReporter {
   report(failure: ReportedFailure): void;
 }

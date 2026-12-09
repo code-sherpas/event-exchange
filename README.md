@@ -688,6 +688,10 @@ rejecting, or a `Request` it could not build — (`request-failed`, a 500, with 
 and what was thrown, never the body). A retry that recovers is never reported, nor a request
 refused for the caller's own mistake.
 
+Your reporter cannot stop the library: if it throws, or is `async` and rejects, deliveries and
+processing go on as if it had reported, and the failure it could not report is written to
+standard error with what it threw.
+
 An application taken off the list for good must also be unsubscribed (`unsubscribe <id>`):
 until then, the log keeps every event its subscription has not accepted.
 

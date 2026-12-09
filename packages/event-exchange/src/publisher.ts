@@ -27,6 +27,7 @@ import {
 } from './subscriptions.js';
 import { currentTraceparent } from './trace.js';
 import { noLeaseRequired, systemClock, randomIds } from './defaults.js';
+import { report } from './reporting.js';
 
 export type DumpReadFailure = { readonly kind: 'dump-read-failure'; readonly cause: unknown };
 
@@ -560,7 +561,7 @@ function buildPublisher<Transaction>(config: PublisherConfig<Transaction>): Publ
           status: { kind: 'stopped', stoppedAt: now, lastError: next.lastError },
         }).map((saved) => {
           if (saved)
-            reporter.report({
+            report(reporter, {
               kind: 'delivery-stopped',
               subscriptionId: subscription.id,
               subscriber: subscription.subscriber,
@@ -645,7 +646,7 @@ function buildPublisher<Transaction>(config: PublisherConfig<Transaction>): Publ
                   message: `refused with ${failure.status} ${failure.code}: ${failure.message}`,
                 });
               case 'credentials-rejected':
-                reporter.report({
+                report(reporter, {
                   kind: 'credentials-rejected',
                   towards: subscription.subscriber,
                   message: failure.message,
@@ -670,7 +671,7 @@ function buildPublisher<Transaction>(config: PublisherConfig<Transaction>): Publ
         return save({ ...subscription, status: { kind: 'initial-copy', staleReported: true } }).map(
           (saved) => {
             if (saved)
-              reporter.report({
+              report(reporter, {
                 kind: 'initial-copy-stuck',
                 subscriptionId: subscription.id,
                 subscriber: subscription.subscriber,
@@ -692,7 +693,7 @@ function buildPublisher<Transaction>(config: PublisherConfig<Transaction>): Publ
             },
           }).map((saved) => {
             if (saved)
-              reporter.report({
+              report(reporter, {
                 kind: 'subscriber-no-longer-authorized',
                 subscriptionId: subscription.id,
                 subscriber: subscription.subscriber,
@@ -706,7 +707,7 @@ function buildPublisher<Transaction>(config: PublisherConfig<Transaction>): Publ
             status: { kind: 'active', health: markLongFailureReported(health) },
           }).map((saved) => {
             if (saved)
-              reporter.report({
+              report(reporter, {
                 kind: 'delivery-failing-for-an-hour',
                 subscriptionId: subscription.id,
                 subscriber: subscription.subscriber,

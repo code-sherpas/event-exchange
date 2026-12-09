@@ -9,6 +9,7 @@ import type {
 } from './ports.js';
 import { LONG_FAILURE_MS } from './subscriptions.js';
 import { noLeaseRequired, randomIds, systemClock } from './defaults.js';
+import { report } from './reporting.js';
 
 /**
  * The runner delivers (in a publisher) and processes (in a subscriber) inside the
@@ -136,7 +137,7 @@ export function createRunner(config: RunnerConfig): Runner {
         failingSince = since;
         if (!longFailureReported && clock.now().getTime() - since.getTime() >= LONG_FAILURE_MS) {
           longFailureReported = true;
-          config.reporter.report({
+          report(config.reporter, {
             kind: 'runner-failing-for-an-hour',
             role: config.role,
             failingSince: since,

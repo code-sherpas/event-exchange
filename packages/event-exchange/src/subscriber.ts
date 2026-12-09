@@ -26,6 +26,7 @@ import {
 import { continueTrace } from './trace.js';
 import { noLeaseRequired, systemClock } from './defaults.js';
 import type { ConfigurationError } from './publisher.js';
+import { report } from './reporting.js';
 
 /** What a handler receives: the state of one aggregate, from an event or from the initial copy. */
 export interface ReceivedState<Data> {
@@ -504,7 +505,7 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
     switch (failure.kind) {
       case 'refused':
         if (!refusalReported)
-          reporter.report({
+          report(reporter, {
             kind: 'subscription-refused',
             publisher,
             reason: failure.code,
@@ -513,7 +514,7 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
         refusalReported = true;
         break;
       case 'credentials-rejected':
-        reporter.report({
+        report(reporter, {
           kind: 'credentials-rejected',
           towards: publisher,
           message: failure.message,
@@ -536,7 +537,7 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
     const nextAttemptAt = new Date(now.getTime() + transientWait(attempts));
     let longFailureReported = previous.longFailureReported;
     if (!longFailureReported && now.getTime() - failingSince.getTime() >= LONG_FAILURE_MS) {
-      reporter.report({
+      report(reporter, {
         kind: 'subscribing-failing-for-an-hour',
         publisher,
         failingSince,
@@ -779,7 +780,7 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
           processing: { kind: 'stopped', stoppedAt: now, lastError: next.lastError },
         }).map((saved) => {
           if (saved)
-            reporter.report({
+            report(reporter, {
               kind: 'processing-stopped',
               subscriptionId: subscription.id,
               publisher: subscription.publisher,
@@ -867,7 +868,7 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
             processing: { kind: 'running', health: markLongFailureReported(health) },
           }).map((saved) => {
             if (saved)
-              reporter.report({
+              report(reporter, {
                 kind: 'processing-failing-for-an-hour',
                 subscriptionId: subscription.id,
                 publisher: subscription.publisher,
