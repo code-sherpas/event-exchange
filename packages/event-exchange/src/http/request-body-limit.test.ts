@@ -2,7 +2,7 @@ import { createServer, type Server } from 'node:http';
 import { connect, type AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createEventExchange } from '../exchange.js';
-import { toEnvelope } from '../events.js';
+import { toEnvelope, type EventEnvelope } from '../events.js';
 import { PERMANENT_WAITS_MS } from '../subscriptions.js';
 import {
   MemoryLeaseStore,
@@ -18,6 +18,7 @@ import {
   createWorld,
   type World,
 } from '../__tests__/world.js';
+import { createHttpSubscriberClient } from './client.js';
 import { toNodeListener } from './node.js';
 import {
   DEFAULT_MAX_REQUEST_BODY_BYTES,
@@ -348,6 +349,107 @@ describe('behind a real Node server', () => {
     expect(answer.status).toBe(413);
     expect(await answer.json()).toEqual(TOO_LARGE);
   });
+
+  /** `fetch`, sending the body as a stream: it goes chunked, without `Content-Length`. */
+  function fetchWithoutContentLength(url: string | URL | Request, init?: RequestInit) {
+    const body = init?.body;
+    if (typeof body !== 'string') return fetch(url, init);
+    return fetch(url, { ...init, body: new Blob([body]).stream(), duplex: 'half' } as RequestInit);
+  }
+
+  /** Delivers `events` `times` times in a row with the client a publisher uses, and tallies the outcomes. */
+  async function deliverInARow(
+    port: number,
+    sending: 'with Content-Length' | 'without Content-Length',
+    bodyBytes: number,
+    times: number,
+  ): Promise<Record<string, number>> {
+    const client = createHttpSubscriberClient({
+      credentials: testCredentials(PUBLISHER),
+      ...(sending === 'with Content-Length' ? {} : { fetch: fetchWithoutContentLength }),
+    });
+    const target = {
+      subscriber: SUBSCRIBER,
+      deliveryUrl: `http://127.0.0.1:${port}/event-exchange/v1/deliveries`,
+    };
+    const tally: Record<string, number> = {};
+    for (let attempt = 0; attempt < times; attempt++) {
+      const outcome = await client.deliver(target, {
+        subscriptionId: 'some-subscription',
+        events: [eventOf(bodyBytes)],
+      });
+      const seen = outcome.match(
+        () => 'accepted',
+        (failure) =>
+          failure.kind === 'refused' ? `refused ${failure.status} ${failure.code}` : failure.kind,
+      );
+      tally[seen] = (tally[seen] ?? 0) + 1;
+    }
+    return tally;
+  }
+
+  /** An event whose data alone takes `bytes`. */
+  function eventOf(bytes: number): EventEnvelope {
+    return {
+      specversion: '1.0',
+      id: '6f1c1f4e-2c8e-4a59-9f43-6a0d0f0b5a11',
+      source: PUBLISHER,
+      type: 'person.changed.v1',
+      subject: 'ana',
+      time: '2026-12-09T00:00:00.000Z',
+      datacontenttype: 'application/json',
+      data: { name: 'a'.repeat(bytes) },
+      position: 1,
+      subjectversion: 1,
+      traceparent: '00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01',
+    };
+  }
+
+  function openConnections(server: Server): Promise<number> {
+    return new Promise((resolve, reject) =>
+      server.getConnections((error, count) => (error ? reject(error) : resolve(count))),
+    );
+  }
+
+  /** Until the server has closed every connection, or `ms` have passed. */
+  async function connectionsAfterClosing(server: Server, ms: number): Promise<number> {
+    const deadline = Date.now() + ms;
+    for (;;) {
+      const count = await openConnections(server);
+      if (count === 0 || Date.now() > deadline) return count;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
+
+  // A delivery larger than the subscriber accepts reaches the publisher as the 413 it is, every
+  // time, never as a broken connection (ALEXANDRIA-921): otherwise the publisher counts it as
+  // transient and its queue takes hours to stop instead of half an hour.
+  // The limit is large enough that the body does not fit whole in the buffers between client and
+  // server, as a real delivery's does not.
+  const LARGE_LIMIT = 256 * 1024;
+  it.each([
+    ['with Content-Length', 'just over the limit', LARGE_LIMIT + 1],
+    ['with Content-Length', 'far over the limit', 16 * LARGE_LIMIT],
+    ['without Content-Length', 'just over the limit', LARGE_LIMIT + 1],
+    ['without Content-Length', 'far over the limit', 16 * LARGE_LIMIT],
+  ] as const)(
+    'refuses every delivery %s %s with 413 body-too-large, closes each connection and keeps serving',
+    async (sending, _size, bodyBytes) => {
+      const world = createWorld();
+      const server = createServer(toNodeListener(subscriberWithLimit(world, LARGE_LIMIT)));
+      servers.push(server);
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const port = (server.address() as AddressInfo).port;
+
+      const tally = await deliverInARow(port, sending, bodyBytes, 10);
+
+      expect(tally).toEqual({ 'refused 413 body-too-large': 10 });
+      expect(await connectionsAfterClosing(server, 1000)).toBe(0);
+      const next = await fetch(`http://127.0.0.1:${port}/event-exchange/nowhere`);
+      expect(next.status).toBe(404);
+    },
+    30_000,
+  );
 });
 
 describe('for the publisher that delivers it', () => {
