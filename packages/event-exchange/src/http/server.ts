@@ -26,11 +26,6 @@ export interface RequestHandlerConfig {
   /** The path prefix of the application's base URL, such as `/event-exchange`; empty for none. */
   readonly basePath: string;
   readonly callerIdentifier: CallerIdentifier;
-  /**
-   * The largest body, in bytes, a route reads: a positive integer, which `createEventExchange`
-   * checks. Larger is refused with 413 before it is read whole. {@link DEFAULT_MAX_REQUEST_BODY_BYTES} when left out.
-   */
-  readonly maxRequestBodyBytes?: number;
   // The transaction type does not cross HTTP, so any publisher or subscriber will do.
 
   readonly publisher?: Publisher<any>;
@@ -164,7 +159,7 @@ function bodyTooLarge(maxBytes: number): Response {
 }
 
 function unreadableBody(): Response {
-  return refuse(400, 'invalid-json', 'the body could not be read');
+  return refuse(400, 'unreadable-body', 'the body could not be read to its end');
 }
 
 /** `Content-Length`, when the caller sent one that is a number; a body without it is counted as it arrives. */
@@ -174,51 +169,66 @@ function declaredLength(request: Request): number | undefined {
   return Number(header.trim());
 }
 
-function readChunk(
-  reader: ReadableStreamDefaultReader<Uint8Array>,
-): ResultAsync<Awaited<ReturnType<typeof reader.read>>, Response> {
-  return ResultAsync.fromPromise(reader.read(), unreadableBody);
-}
+type BodyRead =
+  { readonly kind: 'read'; readonly bytes: Uint8Array } | { readonly kind: 'too-large' };
 
-/** Stops reading and lets the stream go: what the caller sends after this is never held. */
-function stopReading(reader: ReadableStreamDefaultReader<Uint8Array>): ResultAsync<void, never> {
-  return ResultAsync.fromSafePromise(reader.cancel().then(ignore, ignore));
+/** What it starts with when `Content-Length` says nothing: it grows, by doubling, as the body arrives. */
+const INITIAL_BUFFER_BYTES = 64 * 1024;
+
+/**
+ * Copies the body into one buffer, chunk by chunk, and stops at the first chunk that passes
+ * `maxBytes`, letting the stream go without reading the rest. Each chunk is copied and dropped,
+ * so a body in many tiny chunks holds no more than its bytes.
+ */
+async function readUpTo(
+  body: ReadableStream<Uint8Array>,
+  maxBytes: number,
+  declared: number | undefined,
+): Promise<BodyRead> {
+  const reader = body.getReader();
+  let buffer: Uint8Array = new Uint8Array(Math.min(declared ?? INITIAL_BUFFER_BYTES, maxBytes));
+  let received = 0;
+  for (;;) {
+    const chunk = await reader.read();
+    if (chunk.done) return { kind: 'read', bytes: buffer.subarray(0, received) };
+    const length = received + chunk.value.byteLength;
+    if (length > maxBytes) {
+      await reader.cancel().catch(ignore);
+      return { kind: 'too-large' };
+    }
+    if (length > buffer.byteLength) buffer = grown(buffer, length, maxBytes);
+    buffer.set(chunk.value, received);
+    received = length;
+  }
 }
 
 function ignore(): void {}
 
+function grown(buffer: Uint8Array, needed: number, maxBytes: number): Uint8Array {
+  const larger = new Uint8Array(Math.min(Math.max(needed, buffer.byteLength * 2), maxBytes));
+  larger.set(buffer);
+  return larger;
+}
+
+/** A stream that fails while it is read — the caller went away mid-body — is unreadable. */
+const readBodyUpTo = ResultAsync.fromThrowable(readUpTo, unreadableBody);
+
 /**
- * Reads the body up to `maxBytes`, chunk by chunk, and stops at the first chunk that passes
- * it — without reading the rest. Nothing is read at all when `Content-Length` already passes it.
+ * The body up to `maxBytes`. Nothing is read at all when `Content-Length` already passes it:
+ * the stream is left alone, and the server that owns the connection discards it.
  */
 function readBodyBytes(request: Request, maxBytes: number): ResultAsync<Uint8Array, Response> {
   const declared = declaredLength(request);
   if (declared !== undefined && declared > maxBytes) return errAsync(bodyTooLarge(maxBytes));
   if (request.body === null) return okAsync(new Uint8Array(0));
-  const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let received = 0;
-  function readRest(): ResultAsync<Uint8Array, Response> {
-    return readChunk(reader).andThen((chunk) => {
-      if (chunk.done) return okAsync(joinChunks(chunks, received));
-      received += chunk.value.byteLength;
-      if (received > maxBytes)
-        return stopReading(reader).andThen(() => errAsync(bodyTooLarge(maxBytes)));
-      chunks.push(chunk.value);
-      return readRest();
-    });
-  }
-  return readRest();
-}
-
-function joinChunks(chunks: readonly Uint8Array[], length: number): Uint8Array {
-  const joined = new Uint8Array(length);
-  let offset = 0;
-  for (const chunk of chunks) {
-    joined.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return joined;
+  return readBodyUpTo(request.body, maxBytes, declared).andThen(function decideRead(read) {
+    switch (read.kind) {
+      case 'read':
+        return okAsync(read.bytes);
+      case 'too-large':
+        return errAsync(bodyTooLarge(maxBytes));
+    }
+  });
 }
 
 /** As `Request.json()` reads it: UTF-8, a byte order mark ignored. */
@@ -281,10 +291,22 @@ function readStringArray(value: unknown): readonly string[] | undefined {
     : undefined;
 }
 
+/** Every route, reading bodies up to {@link DEFAULT_MAX_REQUEST_BODY_BYTES}. */
 export function createRequestHandler(config: RequestHandlerConfig): RequestHandler {
+  return createBoundedRequestHandler(config, DEFAULT_MAX_REQUEST_BODY_BYTES);
+}
+
+/**
+ * Every route, reading bodies up to `maxBodyBytes`, a positive whole number that the caller —
+ * `createEventExchange` — has checked. Not exported from the package, so no unchecked limit
+ * reaches it.
+ */
+export function createBoundedRequestHandler(
+  config: RequestHandlerConfig,
+  maxBodyBytes: number,
+): RequestHandler {
   const basePath = config.basePath.replace(/\/+$/, '');
   const { publisher, subscriber } = config;
-  const maxBodyBytes = config.maxRequestBodyBytes ?? DEFAULT_MAX_REQUEST_BODY_BYTES;
 
   function handlePublisherRoute(
     own: Publisher<any>,

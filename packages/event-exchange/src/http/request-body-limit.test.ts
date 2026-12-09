@@ -21,7 +21,7 @@ import {
 import { toNodeListener } from './node.js';
 import {
   DEFAULT_MAX_REQUEST_BODY_BYTES,
-  createRequestHandler,
+  createBoundedRequestHandler,
   type RequestHandler,
 } from './server.js';
 
@@ -45,23 +45,27 @@ const TOO_LARGE = {
 function subscriberWithLimit(world: World, maxRequestBodyBytes = LIMIT): RequestHandler {
   const subscriber = world.subscriber.subscriber;
   if (subscriber === undefined) throw new Error('no subscriber');
-  return createRequestHandler({
-    basePath: '/event-exchange',
-    callerIdentifier: testCallerIdentifier([PUBLISHER, SUBSCRIBER]),
-    subscriber,
+  return createBoundedRequestHandler(
+    {
+      basePath: '/event-exchange',
+      callerIdentifier: testCallerIdentifier([PUBLISHER, SUBSCRIBER]),
+      subscriber,
+    },
     maxRequestBodyBytes,
-  });
+  );
 }
 
 function publisherWithLimit(world: World): RequestHandler {
   const publisher = world.publisher.publisher;
   if (publisher === undefined) throw new Error('no publisher');
-  return createRequestHandler({
-    basePath: '/event-exchange',
-    callerIdentifier: testCallerIdentifier([PUBLISHER, SUBSCRIBER]),
-    publisher,
-    maxRequestBodyBytes: LIMIT,
-  });
+  return createBoundedRequestHandler(
+    {
+      basePath: '/event-exchange',
+      callerIdentifier: testCallerIdentifier([PUBLISHER, SUBSCRIBER]),
+      publisher,
+    },
+    LIMIT,
+  );
 }
 
 /** A body that never ends, in chunks of `chunkBytes`, that says how much of it was pulled and whether it was let go. */
@@ -162,6 +166,72 @@ describe('a body over the limit', () => {
     );
 
     expect(answer.status).toBe(401);
+  });
+});
+
+describe('a body whose Content-Length does not tell the truth', () => {
+  it.each([
+    ['lower than what is sent', '10'],
+    ['not a number', 'lots'],
+  ])('is counted as it arrives when Content-Length is %s', async (_situation, contentLength) => {
+    const world = createWorld();
+    const { stream, observed } = endlessBody(1000);
+
+    const answer = await subscriberWithLimit(world)(
+      deliveryRequest(stream, { 'content-length': contentLength }),
+    );
+
+    expect(answer.status).toBe(413);
+    expect(observed.pulledBytes).toBe(LIMIT + 1000);
+  });
+});
+
+describe('a body in many tiny chunks', () => {
+  function inChunksOf(bytes: Uint8Array, size: number): ReadableStream<Uint8Array> {
+    let offset = 0;
+    return new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (offset >= bytes.byteLength) return controller.close();
+        controller.enqueue(bytes.slice(offset, offset + size));
+        offset += size;
+      },
+    });
+  }
+
+  it.each([
+    ['at the limit, is read whole', 0, 200],
+    ['one byte over it, is refused', 1, 413],
+  ])('one byte each, %s', async (_situation, overBy, status) => {
+    const world = createWorld();
+    const bytes = new TextEncoder().encode(await nextDeliveryOf(world, 2000));
+
+    const answer = await subscriberWithLimit(
+      world,
+      2000 - overBy,
+    )(deliveryRequest(inChunksOf(bytes, 1)));
+
+    expect(answer.status).toBe(status);
+  });
+});
+
+describe('a body that cannot be read to its end', () => {
+  it('is refused with 400 and its reason when the stream fails midway — the caller went away', async () => {
+    const world = createWorld();
+    let sent = false;
+    const failing = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (sent) return controller.error(new Error('the connection was reset'));
+        sent = true;
+        controller.enqueue(new TextEncoder().encode('{"subscription":'));
+      },
+    });
+
+    const answer = await subscriberWithLimit(world)(deliveryRequest(failing));
+
+    expect(answer.status).toBe(400);
+    expect(await answer.json()).toEqual({
+      error: { code: 'unreadable-body', message: 'the body could not be read to its end' },
+    });
   });
 });
 
