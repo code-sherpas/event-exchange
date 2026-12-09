@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { createEventExchange, type EventExchange } from '../exchange.js';
 import type { DumpReader, EventToRecord } from '../publisher.js';
 import type { ReportedFailure } from '../ports.js';
+import type { StandardSchemaV1 } from '../schema.js';
 import { handle, type HandlerFailure, type SubscribedEventType } from '../subscriber.js';
 import {
   InMemoryNetwork,
@@ -47,6 +48,17 @@ export const personChangedQuotingTheValue: z.ZodType<Person> = z.object({
   id: z.string(),
   name: z.string({ error: quoteTheRefusedValue }),
 });
+
+/** `person.changed.v1` with a validator that throws, with the value in what it throws. */
+export const personChangedThrowingWithTheValue: StandardSchemaV1<unknown, Person> = {
+  '~standard': {
+    version: 1,
+    vendor: 'test',
+    validate: function throwWithTheValue(value) {
+      throw new Error(`cannot validate ${JSON.stringify(value)}`);
+    },
+  },
+};
 
 /**
  * The same, stricter about names: an email is not one. A subscriber that has it refuses what
@@ -240,7 +252,7 @@ export function createWorld(
     readonly errorTracking?: ErrorTracking;
     /** The schema of `person.changed.v1` each application validates with: `personChanged` when left out. */
     readonly personChangedSchema?: {
-      readonly publisher?: z.ZodType<Person>;
+      readonly publisher?: StandardSchemaV1<unknown, Person>;
       readonly subscriber?: z.ZodType<Person>;
     };
   } = {},

@@ -12,6 +12,7 @@ import {
   createWorld,
   personChangedQuotingTheValue,
   personChangedRefusingEmailsQuotingThem,
+  personChangedThrowingWithTheValue,
   type World,
 } from './__tests__/world.js';
 
@@ -110,6 +111,49 @@ describe('an item of the dump that the publisher’s validator refuses, quoting 
       }),
     ]);
     expect(JSON.stringify(world.publisherReporter.reported)).not.toContain(REFUSED_VALUE);
+  });
+});
+
+describe('an item of the dump whose validator throws, quoting it', () => {
+  it('answers 500 saying the validator threw, and not what it threw', async () => {
+    const world = createWorld({
+      personChangedSchema: { publisher: personChangedThrowingWithTheValue },
+    });
+    world.people.corrupt({ person: { id: 'ana', name: REFUSED_VALUE }, version: 1 });
+    await world.pass();
+    const response = await askForTheFirstPageOverHttp(world);
+    const body = await response.text();
+    expect(response.status).toBe(500);
+    expect(JSON.parse(body)).toEqual({
+      error: {
+        code: 'invalid-dump-item',
+        message: `${PERSON_CHANGED}: subject ana, version 1, could not be validated: its validator threw`,
+      },
+    });
+    expect(body).not.toContain(REFUSED_VALUE);
+    expect(subscribingLastError(world)).not.toContain(REFUSED_VALUE);
+    expect(JSON.stringify(world.publisherReporter.reported)).not.toContain(REFUSED_VALUE);
+  });
+});
+
+describe('an event the application records, that the publisher’s validator refuses', () => {
+  it('fails the record, and hands the validator’s messages only to the application', async () => {
+    const world = createWorld({ personChangedSchema: { publisher: personChangedQuotingTheValue } });
+    const publisher = world.publisher.publisher;
+    if (publisher === undefined) throw new Error('no publisher');
+    const outcome = await world.publisherStore.transaction((transaction) =>
+      publisher.record(transaction, [
+        { type: PERSON_CHANGED, subject: 'ana', subjectVersion: 1, data: { id: 'ana', name: 7 } },
+      ]),
+    );
+    expect(outcome._unsafeUnwrapErr()).toEqual({
+      kind: 'schema-violation',
+      type: PERSON_CHANGED,
+      issues: ['name: 7 is not a name'],
+      where: { kind: 'paths', paths: ['name'] },
+    });
+    expect(world.publisherStore.log).toEqual([]);
+    expect(world.publisherReporter.reported).toEqual([]);
   });
 });
 
