@@ -4,6 +4,8 @@ import { isApplicationName, isEventTypeName } from './names.js';
 import type {
   CallFailure,
   Clock,
+  DiscardCause,
+  DiscardedEvent,
   FailureReporter,
   InboxSummary,
   LeaseGuard,
@@ -361,9 +363,32 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
   }
 
   /**
+   * Reports the events a subscription's inbox still held when it was deleted, once that
+   * deletion committed: they are gone, and nothing else would say so. An empty inbox lost
+   * nothing, and reports nothing.
+   */
+  function reportDiscarded(
+    subscriptionId: string,
+    publisher: string,
+    cause: DiscardCause,
+    discarded: readonly DiscardedEvent[],
+  ): void {
+    if (discarded.length === 0) return;
+    reporter.report({
+      kind: 'unprocessed-events-discarded',
+      subscriptionId,
+      publisher,
+      cause,
+      count: discarded.length,
+      events: discarded,
+    });
+  }
+
+  /**
    * Stores the subscription the publisher answered with, replacing what this application had
    * for that publisher, only while this instance still holds the lease: once delivery has
    * started, a replace by an instance that lost it would wipe what the other one received.
+   * What the replaced one's inbox had not processed is discarded with it, and reported.
    */
   function storeLocally(
     id: string,
@@ -371,9 +396,22 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
     types: readonly string[],
     lease: LeaseGuard,
   ): ResultAsync<void, SubscribingFailure> {
-    return ensureLeaseHeld(lease).andThen(() =>
-      store.replaceSubscription(newLocalSubscription(id, publisher, types)),
-    );
+    return ensureLeaseHeld(lease)
+      .andThen(() => store.replaceSubscription(newLocalSubscription(id, publisher, types)))
+      .map((stored) => {
+        switch (stored.kind) {
+          case 'inserted':
+            return;
+          case 'replaced':
+            reportDiscarded(
+              stored.replacedId,
+              publisher,
+              { kind: 'replaced', by: id },
+              stored.discarded,
+            );
+            return;
+        }
+      });
   }
 
   function dumpType(
@@ -947,7 +985,21 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
             ? okAsync('not-found')
             : errAsync(failure),
         )
-        .andThen(() => store.deleteSubscription(id));
+        .andThen(() => store.deleteSubscription(id))
+        .map((deleted) => {
+          switch (deleted.kind) {
+            case 'not-found':
+              return 'not-found' as const;
+            case 'deleted':
+              reportDiscarded(
+                id,
+                subscription.publisher,
+                { kind: 'unsubscribed' },
+                deleted.discarded,
+              );
+              return 'deleted' as const;
+          }
+        });
     });
   }
 

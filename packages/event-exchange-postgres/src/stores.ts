@@ -1,5 +1,6 @@
 import { ResultAsync, okAsync } from 'neverthrow';
 import type {
+  DiscardedEvent,
   EventToAppend,
   InboxSummary,
   LeaseStore,
@@ -49,6 +50,20 @@ function toEvent(row: Row, source: string): LoggedEvent {
     traceparent: String(row['traceparent']),
     data: row['data'],
   };
+}
+
+function toDiscardedEvent(row: Row): DiscardedEvent {
+  return {
+    publisher: String(row['source']),
+    type: String(row['type']),
+    id: String(row['id']),
+    subject: String(row['subject']),
+    position: toNumber(row['position']),
+  };
+}
+
+function byPosition(a: DiscardedEvent, b: DiscardedEvent): number {
+  return a.position - b.position;
 }
 
 function toHealth(row: Row): QueueHealth {
@@ -399,6 +414,32 @@ export function createPostgresSubscriberStore<Transaction>(
     );
   }
 
+  /**
+   * Deletes a subscription whose row the caller has locked, and its inbox, returning the
+   * events the inbox held, in order of position. An event being processed holds its row:
+   * this waits for it, and does not return it once it was processed.
+   */
+  function deleteWithInbox(
+    executor: SqlExecutor,
+    id: string,
+    operation: string,
+  ): ResultAsync<readonly DiscardedEvent[], StoreFailure> {
+    return run(
+      executor,
+      operation,
+      `delete from event_exchange.received_event where subscription_id = $1::uuid
+       returning source, type, id, subject, position`,
+      [id],
+    ).andThen((rows) =>
+      run(
+        executor,
+        operation,
+        'delete from event_exchange.subscriber_subscription where id = $1::uuid',
+        [id],
+      ).map(() => rows.map(toDiscardedEvent).sort(byPosition)),
+    );
+  }
+
   return {
     transaction,
     findSubscriptionByPublisher: (publisher) => findWhere('publisher', publisher),
@@ -419,28 +460,38 @@ export function createPostgresSubscriberStore<Transaction>(
         return run(
           executor,
           'replace a subscription',
-          'delete from event_exchange.subscriber_subscription where publisher = $1',
+          // Locked, as receiving locks it, so nothing reaches its inbox once it is read.
+          'select id from event_exchange.subscriber_subscription where publisher = $1 for update',
           [subscription.publisher],
-        ).andThen(() =>
-          run(
-            executor,
-            'replace a subscription',
-            `insert into event_exchange.subscriber_subscription
+        )
+          .andThen((rows) => {
+            const existing = rows[0];
+            if (existing === undefined) return okAsync({ kind: 'inserted' as const });
+            const replacedId = String(existing['id']);
+            return deleteWithInbox(executor, replacedId, 'replace a subscription').map(
+              (discarded) => ({ kind: 'replaced' as const, replacedId, discarded }),
+            );
+          })
+          .andThen((replaced) =>
+            run(
+              executor,
+              'replace a subscription',
+              `insert into event_exchange.subscriber_subscription
                (id, publisher, types, last_received_position, revision, state,
                 failing_since, next_attempt_at, transient_failures, permanent_failures,
                 long_failure_reported, last_error, stopped_at)
              values ($1::uuid, $2, $3::text[], $4::bigint, $5::integer, $6, ${HEALTH_PARAMETERS(7)})`,
-            [
-              subscription.id,
-              subscription.publisher,
-              [...subscription.types],
-              subscription.lastReceivedPosition,
-              subscription.revision,
-              ...processingColumns(subscription.processing),
-            ],
-          ),
-        );
-      }).map(() => undefined);
+              [
+                subscription.id,
+                subscription.publisher,
+                [...subscription.types],
+                subscription.lastReceivedPosition,
+                subscription.revision,
+                ...processingColumns(subscription.processing),
+              ],
+            ).map(() => replaced),
+          );
+      });
     },
 
     saveSubscription(subscription) {
@@ -462,12 +513,24 @@ export function createPostgresSubscriberStore<Transaction>(
     },
 
     deleteSubscription(id) {
-      return run(
-        pool,
-        'delete a subscription',
-        'delete from event_exchange.subscriber_subscription where id = $1::uuid returning id',
-        [id],
-      ).map((rows) => (rows.length === 1 ? ('deleted' as const) : ('not-found' as const)));
+      const operation = 'delete a subscription';
+      return transaction((opened) => {
+        const executor = database.within(opened);
+        return run(
+          executor,
+          operation,
+          // Locked, as receiving locks it, so nothing reaches its inbox once it is read.
+          'select id from event_exchange.subscriber_subscription where id = $1::uuid for update',
+          [id],
+        ).andThen((rows) =>
+          rows.length === 0
+            ? okAsync({ kind: 'not-found' as const })
+            : deleteWithInbox(executor, id, operation).map((discarded) => ({
+                kind: 'deleted' as const,
+                discarded,
+              })),
+        );
+      });
     },
 
     receiveEvents(subscriptionId, events) {

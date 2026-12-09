@@ -181,7 +181,39 @@ export type ReportedFailure =
       readonly headersSent: boolean;
       /** What was thrown or rejected, as it was: usually an `Error`, with its stack. */
       readonly cause: unknown;
+    }
+  | {
+      /**
+       * A subscription was replaced by another one for its publisher, or unsubscribed, with
+       * events in its inbox that were never processed: they were discarded with it, so a
+       * reaction never produced their effect. Reported once, after the deletion committed,
+       * and only when the inbox was not empty. It needs no alert: nothing is left stuck for a
+       * person to resume.
+       */
+      readonly kind: 'unprocessed-events-discarded';
+      readonly subscriptionId: string;
+      readonly publisher: string;
+      readonly cause: DiscardCause;
+      readonly count: number;
+      /** In order of position. */
+      readonly events: readonly DiscardedEvent[];
     };
+
+/** Why a subscription's inbox was discarded. */
+export type DiscardCause =
+  /** Another subscription for the same publisher was stored in its place: `by` is its id. */
+  | { readonly kind: 'replaced'; readonly by: string }
+  /** It was unsubscribed. */
+  | { readonly kind: 'unsubscribed' };
+
+/** An event a subscription had received and not processed: which one, never its data. */
+export interface DiscardedEvent {
+  readonly publisher: string;
+  readonly type: string;
+  readonly id: string;
+  readonly subject: string;
+  readonly position: number;
+}
 
 /**
  * The application's error tracking. It may be `async`; the library does not wait for it. A
@@ -256,11 +288,32 @@ export interface SubscriberStore<Transaction> {
   ): ResultAsync<SubscriberSubscription | undefined, StoreFailure>;
   findSubscriptionById(id: string): ResultAsync<SubscriberSubscription | undefined, StoreFailure>;
   listSubscriptions(): ResultAsync<readonly SubscriberSubscription[], StoreFailure>;
-  /** Inserts it, replacing whatever this publisher had, with its inbox. */
-  replaceSubscription(subscription: SubscriberSubscription): ResultAsync<void, StoreFailure>;
+  /**
+   * Inserts it, replacing whatever this publisher had, with its inbox, in one transaction.
+   * Returns what it replaced and the events that inbox still held, so they are not lost
+   * unseen: nothing can be received into it between reading them and deleting them.
+   */
+  replaceSubscription(subscription: SubscriberSubscription): ResultAsync<
+    | { readonly kind: 'inserted' }
+    | {
+        readonly kind: 'replaced';
+        readonly replacedId: string;
+        readonly discarded: readonly DiscardedEvent[];
+      },
+    StoreFailure
+  >;
   saveSubscription(subscription: SubscriberSubscription): ResultAsync<SaveOutcome, StoreFailure>;
-  /** Deletes it with its inbox. */
-  deleteSubscription(id: string): ResultAsync<'deleted' | 'not-found', StoreFailure>;
+  /**
+   * Deletes it with its inbox, in one transaction, returning the events that inbox still
+   * held, in order of position.
+   */
+  deleteSubscription(
+    id: string,
+  ): ResultAsync<
+    | { readonly kind: 'deleted'; readonly discarded: readonly DiscardedEvent[] }
+    | { readonly kind: 'not-found' },
+    StoreFailure
+  >;
 
   /**
    * Stores, in one transaction, the events whose position is greater than the last one
