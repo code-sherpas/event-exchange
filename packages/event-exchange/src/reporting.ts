@@ -1,5 +1,6 @@
 import { Result, ResultAsync, ok } from 'neverthrow';
 import type { FailureOrigin, FailureReporter, ReportedFailure } from './ports.js';
+import { describeError } from './foreign-errors.js';
 
 /*
  * The one way the library hands a failure to the application's reporter. Lint refuses a
@@ -24,9 +25,17 @@ export function reportToStandardError(failure: ReportedFailure): void {
   console.error('event-exchange:', failure);
 }
 
-/** Writes to standard error a failure the reporter failed on, with what it threw or rejected with. */
+/**
+ * Writes to standard error a failure the reporter failed on, with the class and code of what
+ * it threw or rejected with: never its text, which can quote what it was handed — the origin
+ * included.
+ */
 function reporterFailedOn(failure: ReportedFailure, reporterFailure: unknown): void {
-  console.error('event-exchange: the failure reporter failed on', failure, reporterFailure);
+  console.error(
+    'event-exchange: the failure reporter failed on',
+    failure,
+    describeError(reporterFailure),
+  );
 }
 
 /** The same, as a result: a standard error that cannot be written to fails nothing else. */

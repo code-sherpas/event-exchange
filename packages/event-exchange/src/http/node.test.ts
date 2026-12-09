@@ -361,7 +361,7 @@ describe('a reporter that fails', () => {
         expect(standardError).toHaveBeenCalledWith(
           'event-exchange: the failure reporter failed on',
           expect.objectContaining({ kind: 'request-failed' }),
-          expect.any(Error),
+          'Error',
         ),
       );
       expect((await sendRaw(port, UNKNOWN_ROUTE)).status).toBe(500);

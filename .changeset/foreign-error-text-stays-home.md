@@ -21,11 +21,15 @@ argument, `origin: { error }`: what the store or the handler threw, as it was, h
 the failure with `processing-stopped`, `subscribing-failing-for-an-hour`,
 `runner-failing-for-an-hour` and `request-failed` (not when the `Request` could not be built,
 because what `Headers` throws quotes a header). A reporter that takes one argument keeps working
-and receives none of it; one that sends the failure to error tracking as it is sends no value.
-The origin never goes to standard error. The `StoreFailure` returned to the application's own
+and receives none of it. The origin never goes to standard error, and a reporter that throws or
+rejects is written there by the class of what it threw, not its text, which could quote the
+origin; `toNodeListener` without a reporter no longer prints what the handler threw. A code is
+kept only when it is a string that reads as one; an error that throws when read is
+`unreadable`. The `StoreFailure` returned to the application's own
 calls keeps `cause`, as before. `describeError`, `summarizeError` and `ErrorSummary` are
 exported, for a handler that writes the `reason` of a failure it declares: that `reason` is kept
 and reported as the handler wrote it. `RecordingReporter` keeps the origins in `origins`, and
 `Outage.start` takes the error the database throws.
 
-A `lastError` stored before the upgrade keeps its text until its queue moves again or is resumed.
+A `lastError` stored before the upgrade keeps its text until its queue moves again or is resumed;
+a queue retrying at the upgrade can report it once more after its hour.

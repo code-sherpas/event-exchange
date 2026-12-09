@@ -133,8 +133,10 @@ keeps as a last error, shows in `status`, prints on the command line, reports or
 HTTP carries the text of an error it did not make. It carries what failed — the operation, the
 class of the error and its code: `the store failed to run a transaction: DatabaseError, code 23505`
 — which tells one failure from another and is enough to look it up, without the data. A code is
-kept only when it reads as one (letters, digits and `_ . : -`, up to 64): Postgres's SQLSTATE,
-Prisma's `P2002`, Node's `ECONNREFUSED`.
+kept only when it is a string that reads as one (letters, digits and `_ . : -`, up to 64):
+Postgres's SQLSTATE, Prisma's `P2002`, Node's `ECONNREFUSED`; a number is not, because an id is
+a number too. An error that throws when it is read — a getter, a revoked proxy — is kept as
+`unreadable`, and nothing fails because of it.
 
 **The error itself stays with the application.** It is the application's own diagnosis, so it
 reaches the application's code and nothing else:
@@ -143,9 +145,17 @@ reaches the application's code and nothing else:
   `unsubscribe` — the `StoreFailure` carries it in `cause`, as before;
 - where the library reports a failure that came from it, it hands it to the `FailureReporter` as
   the report's second argument, `origin`, apart from the failure: `report(failure, { error })`.
-  The failure can go to error tracking as it is; the origin is for wherever the application may
-  keep values, or for nowhere. When the reporter fails, the failure goes to standard error and
-  the origin does not.
+  The failure carries no text of an error the library did not make; the origin is for wherever
+  the application may keep values, or for nowhere. When the reporter fails, the failure goes to
+  standard error with the class and code of what the reporter threw — never its text, which can
+  quote the origin it was handed — and the origin does not. `toNodeListener` used on its own,
+  without a reporter, writes only the failure: the error the handler threw, and its stack, go
+  nowhere.
+
+What a report still carries as text, written elsewhere than in the library: the `reason` a
+handler declares, as it wrote it (below); the `message` of `credentials-rejected` and of
+`subscription-refused`, which come from the identity provider and from the publisher's library
+and describe this application's credentials and subscription.
 
 | Where the error comes from                             | What is kept and reported                                                                                                                 | `origin` of the report                                   |
 | ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
@@ -169,7 +179,10 @@ own text on the other side (see «What a validator says»); an answer from somet
 it — a proxy, a framework's error handler — is not told apart.
 
 **Upgrading.** A `lastError` stored before the upgrade keeps its text until its queue moves
-again or is resumed.
+again or is resumed, and `status` shows it meanwhile. A queue that was retrying at the upgrade
+can report it once more, as `processing-failing-for-an-hour` or `delivery-failing-for-an-hour`,
+when its hour comes before its next attempt. The stored texts are not rewritten: nothing that
+has been reported is unreported by it, and a queue that moves stores the new text.
 
 The cells: through the runners, `foreign-error-text.test.ts` (the store and a handler,
 processing and subscribing, a runner, the command line, a declared reason, what is kept of each
@@ -325,8 +338,8 @@ processing an event and deleting it from the inbox commit together; nothing is e
   when the `Request` was not built does not even go there, because it quotes the header it
   refused («What an error the library did not make leaves»).
   `createEventExchange` hands its `reporter` to `nodeListener`; `toNodeListener` called on its
-  own, without one, writes it to standard error, and so does a reporter that throws or
-  rejects. Either way the process keeps serving; the cells are in `http/node.test.ts`.
+  own, without one, writes the failure to standard error — without the error the handler threw —
+  and so does a reporter that throws or rejects. Either way the process keeps serving; the cells are in `http/node.test.ts`.
 - **Subscribe**: created (201); already existed (200); refused for an invalid request — no
   types, a delivery URL that is not HTTPS (400) — not authorized (403), unknown type (400) or
   different types (409); the publisher not answering (transient, retried).
