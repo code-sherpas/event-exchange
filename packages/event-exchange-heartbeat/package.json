@@ -1,6 +1,6 @@
 {
   "name": "@code-sherpas/event-exchange-heartbeat",
-  "version": "0.0.0",
+  "version": "0.4.0",
   "description": "The availability signal for @code-sherpas/event-exchange, as a heartbeat: once a minute, a GET to the heartbeat's URL while nothing needs a person, and a POST to its /fail with what does. Works with Better Stack's heartbeats, and any that read <url> and <url>/fail the same way.",
   "license": "MIT",
   "repository": {

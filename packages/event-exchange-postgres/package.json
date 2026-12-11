@@ -1,6 +1,6 @@
 {
   "name": "@code-sherpas/event-exchange-postgres",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "PostgreSQL storage for @code-sherpas/event-exchange: the publisher's log, the subscriber's inbox, the runner's lease and the credential cache, in a schema of their own. SQL only; the application runs it through its own client.",
   "license": "MIT",
   "repository": {
