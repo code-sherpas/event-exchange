@@ -834,11 +834,13 @@ Retries, failures shorter than an hour and the calls an application refuses open
 
 `createHeartbeatSignal({ url })`, from `@code-sherpas/event-exchange-heartbeat`, signals to a
 heartbeat: `GET <url>` while the application is available, `POST <url>/fail` with every
-situation in words while it is not. The heartbeat opens an incident on the first failure, keeps
-it open, and resolves it on the next `GET`. It also opens one when nothing arrives within its
-period and grace: that is how an application, or its runner, that is down alerts. Better
-Stack's heartbeats work that way, on its free plan; so do others that read `<url>` and
-`<url>/fail`. With Better Stack:
+situation in words while it is not. A heartbeat opens an incident on the first failure and keeps
+it open; it also opens one when nothing arrives within its period and grace, which is how an
+application, or its runner, that is down alerts. Better Stack's heartbeats, on its free plan,
+take `<url>` and `<url>/fail` this way. **That the next `GET` resolves an incident opened with
+`/fail` is what their documentation implies, and is not yet confirmed against a real
+heartbeat** — `event-exchange test-alert` against one is how to confirm it (step 3). With
+Better Stack:
 
 1. **Heartbeats → Create heartbeat**, one per application, named
    `<application> · event-exchange`: expected **every minute**, with a **grace period** longer
@@ -847,11 +849,16 @@ Stack's heartbeats work that way, on its free plan; so do others that read `<url
 2. Copy its URL into the application's environment as a secret, for instance
    `EVENT_EXCHANGE_HEARTBEAT_URL`. Whoever has it can open and resolve its incidents, so the
    library never writes it in a failure, a report or a log.
-3. Run `event-exchange test-alert` in the application's shell: it opens an incident and resolves
-   it.
+3. Run `event-exchange test-alert` in the application's shell: it signals a test situation,
+   which opens an incident, and the running application's next signal, within a minute,
+   resolves it — or keeps it open if something is really wrong. The command signals nothing
+   else: it runs in a process of its own, which does not know what the running instance knows,
+   so it never closes an alert from there.
 
-The signal is given from the first step of a runner's pass, so it says what the passes before it
-left, and it is given only by the instance that holds the lease. An application that publishes
+The signal is given at the start of a runner's pass, so it says what the passes before it left,
+and again each time a long pass checks the lease — before each batch, page or event — so a large
+initial copy does not silence it; it is given only by the instance that holds the lease. A single
+handler that takes longer than the heartbeat's grace does silence it, and alerts as down. An application that publishes
 and subscribes holds both leases in one instance, so the signal sees both roles. What only the
 instance that runs knows — a subscription refused at start, credentials refused — is seen again
 by the instance that takes over after a deploy at its first attempt. A database that does not

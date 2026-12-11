@@ -127,6 +127,8 @@ export class People {
 
   /** When set, the dump cannot read the current state. */
   readFails = false;
+  /** When set, called before each page the dump reads: to make it slow, for instance. */
+  beforeEachPage: (() => void) | undefined;
 
   /**
    * Puts an aggregate in the publisher's data as it should never be — no id, no positive
@@ -138,6 +140,7 @@ export class People {
   }
 
   readonly dump: DumpReader = ({ cursor, limit }) => {
+    this.beforeEachPage?.();
     if (this.readFails)
       return errAsync({ kind: 'dump-read-failure', cause: new Error('the database is down') });
     const all = [...this.byId.values()].sort((a, b) => a.person.id.localeCompare(b.person.id));

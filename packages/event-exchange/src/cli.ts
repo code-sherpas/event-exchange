@@ -27,6 +27,8 @@ export interface CommandLineConfig {
   readonly subscriber?: Subscriber;
   /** The application's availability signal, when it has one. */
   readonly availability?: AvailabilityBeat;
+  /** This application's name, as its signal carries it. */
+  readonly application: string;
   readonly clock?: Clock;
 }
 
@@ -114,7 +116,7 @@ function failed(failure: StoreFailure | CallFailure | SignalNotGiven): CommandLi
     case 'signal-not-given':
       return {
         exitCode: 1,
-        output: `the availability signal failed ${failure.step}: ${describeSignalFailure(failure.failure)}`,
+        output: `the availability signal failed: ${describeSignalFailure(failure.failure)}`,
       };
     case 'store-failure':
       return {
@@ -130,10 +132,9 @@ function failed(failure: StoreFailure | CallFailure | SignalNotGiven): CommandLi
   }
 }
 
-/** The availability signal failed, at the test situation or at the real availability after it. */
+/** The availability signal failed. */
 type SignalNotGiven = {
   readonly kind: 'signal-not-given';
-  readonly step: 'signalling the test situation' | 'signalling the availability after it';
   readonly failure: AvailabilitySignalFailure;
 };
 
@@ -146,53 +147,34 @@ function describeSignalFailure(failure: AvailabilitySignalFailure): string {
   }
 }
 
+/**
+ * Signals a test situation, and only that: the command line runs in a process of its own, which
+ * does not know what the instance that holds the lease knows — a subscription refused, credentials
+ * refused — so signalling «available» from here could close a real alert. The next signal of
+ * that instance, within a minute, says what holds: it closes the test alert, or keeps the alert
+ * open for what is really wrong.
+ */
 function testAlert(
   availability: AvailabilityBeat,
+  application: string,
   now: Date,
-): ResultAsync<CommandLineOutcome, StoreFailure | SignalNotGiven> {
-  return (
-    availability
-      .current()
-      .andThen((before) =>
-        availability
-          .give({
-            kind: 'unavailable',
-            application: before.application,
-            situations: [{ kind: 'test-alert', requestedAt: now }],
-          })
-          .mapErr((failure): SignalNotGiven => ({
-            kind: 'signal-not-given',
-            step: 'signalling the test situation',
-            failure,
-          })),
-      )
-      // Worked out again, so what is signalled last is what holds now.
-      .andThen(() => availability.current())
-      .andThen((after) =>
-        availability
-          .give(after)
-          .mapErr((failure): SignalNotGiven => ({
-            kind: 'signal-not-given',
-            step: 'signalling the availability after it',
-            failure,
-          }))
-          .map((): CommandLineOutcome => {
-            switch (after.kind) {
-              case 'available':
-                return {
-                  exitCode: 0,
-                  output:
-                    'signalled a test situation, then «available»: the test alert opens and closes',
-                };
-              case 'unavailable':
-                return {
-                  exitCode: 0,
-                  output: `signalled a test situation, then the ${after.situations.length} situation(s) that hold now: the alert stays open for them (see status)`,
-                };
-            }
-          }),
-      )
-  );
+): ResultAsync<CommandLineOutcome, SignalNotGiven> {
+  return availability
+    .give({
+      kind: 'unavailable',
+      application,
+      situations: [{ kind: 'test-alert', requestedAt: now }],
+    })
+    .mapErr(function notGiven(failure): SignalNotGiven {
+      return { kind: 'signal-not-given', failure };
+    })
+    .map(function given(): CommandLineOutcome {
+      return {
+        exitCode: 0,
+        output:
+          'signalled a test situation: the alert opens now, and the running application closes it at its next signal, within a minute — or keeps it open if something is really wrong (see status)',
+      };
+    });
 }
 
 type Change =
@@ -305,7 +287,7 @@ export function runCommandLine(
           exitCode: 1,
           output: 'no availability signal is configured in this application',
         });
-      outcome = testAlert(config.availability, clock.now());
+      outcome = testAlert(config.availability, config.application, clock.now());
       break;
   }
   return outcome.match(

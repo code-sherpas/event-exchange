@@ -105,11 +105,14 @@ describe('the availability signal', () => {
     expect(heartbeat.incidentsResolved).toBe(1);
   });
 
-  it('opens and resolves a test incident from the command line', async () => {
+  it('opens a test incident from the command line, which the running application resolves at its next signal', async () => {
     const { school } = await publisherAndSchool();
     const before = heartbeat.requests.length;
     const outcome = await school.exchange.commandLine(['test-alert']);
     expect(outcome.exitCode).toBe(0);
+    expect(heartbeat.requests.slice(before).map((request) => request.method)).toEqual(['POST']);
+    expect(heartbeat.openIncident).toContain('a test alert, asked for from the command line');
+    await aMinuteLater(school);
     expect(heartbeat.requests.slice(before).map((request) => request.method)).toEqual([
       'POST',
       'GET',

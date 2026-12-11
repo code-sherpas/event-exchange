@@ -1127,8 +1127,8 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
     application: config.application,
     ensureSubscribed,
     subscribingStates: () => subscribing,
-    availability: () =>
-      store.listSubscriptions().map((subscriptions) => {
+    availability: function availability() {
+      return store.listSubscriptions().map(function situationsOf(subscriptions) {
         const now = clock.now();
         return [
           ...subscriptions.flatMap((subscription) => subscriberSituations(subscription, now)),
@@ -1136,7 +1136,8 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
             subscribingSituations(publisher, state, now),
           ),
         ];
-      }),
+      });
+    },
     receive,
     processPending,
     onReceived: (listener) => {

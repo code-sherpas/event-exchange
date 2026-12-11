@@ -216,17 +216,15 @@ export function createEventExchange<Transaction>(
       : {}),
   };
   // The signal is given by one runner only: the subscriber's when there is one.
-  const beatStep = beat === undefined ? [] : [beat.beat];
+  const signal = beat === undefined ? {} : { signal: beat.beat };
   const publisherRunner =
     publisher === undefined
       ? undefined
       : createRunner({
           ...runnerShared,
           role: 'publisher',
-          steps:
-            subscriber === undefined
-              ? [...beatStep, publisher.deliverPending]
-              : [publisher.deliverPending],
+          ...(subscriber === undefined ? signal : {}),
+          steps: [publisher.deliverPending],
           periodicJobs: [
             {
               name: 'delete-delivered-events',
@@ -241,7 +239,8 @@ export function createEventExchange<Transaction>(
       : createRunner({
           ...runnerShared,
           role: 'subscriber',
-          steps: [...beatStep, subscriber.ensureSubscribed, subscriber.processPending],
+          ...signal,
+          steps: [subscriber.ensureSubscribed, subscriber.processPending],
         });
   if (publisherRunner !== undefined) publisher?.onRecorded(publisherRunner.wake);
   if (subscriberRunner !== undefined) subscriber?.onReceived(subscriberRunner.wake);
@@ -286,6 +285,7 @@ export function createEventExchange<Transaction>(
         ...(publisher === undefined ? {} : { publisher }),
         ...(subscriber === undefined ? {} : { subscriber }),
         ...(beat === undefined ? {} : { availability: beat }),
+        application: config.application,
         ...(config.clock === undefined ? {} : { clock: config.clock }),
       }),
     runners: { publisher: publisherRunner, subscriber: subscriberRunner },

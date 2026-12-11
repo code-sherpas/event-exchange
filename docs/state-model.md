@@ -441,7 +441,7 @@ reported at once as `availability-signal-failing`, once per streak; no answer, a
 server error, or a signal that throws: reported once it has lasted an hour, once per streak.
 Either way the pass goes on, and the next minute signals again; a signal given starts a new
 streak. From the command line, `test-alert` exits 1 when no signal is configured, or naming the
-step and the failure when the signal fails; it exits 0 having signalled both.
+failure when the signal fails; it exits 0 having signalled the test situation.
 
 ## Time
 
@@ -449,7 +449,7 @@ step and the failure when the signal fails; it exits 0 having signalled both.
 | -------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
 | A queue has failed for an hour                                                                                             | Reported once per failing streak; signalled as `failing-for-an-hour` until it recovers       |
 | A minute has gone by since the last availability signal                                                                    | The availability is signalled again, by the instance that holds the lease                    |
-| A subscription has been in initial copy for 24 hours                                                                       | Reported once                                                                                |
+| A subscription has been in initial copy for 24 hours                                                                       | Reported once; signalled as `initial-copy-stuck` until it activates                          |
 | An event accepted by every subscription of its type is older than the retention (`retentionMs`, 30 days unless configured) | Deleted by the daily job, so up to a day later; one some subscription has not accepted stays |
 | A token is within 5 minutes of expiring                                                                                    | Renewed instead of used                                                                      |
 | A third of the runner's lease (10 s) has gone by during a pass                                                             | The pass renews it before its next batch, page or event                                      |

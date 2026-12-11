@@ -398,31 +398,29 @@ describe('when the signal cannot be given', () => {
 });
 
 describe('the command line', () => {
-  it('opens a test alert and closes it when nothing else is wrong', async () => {
+  it('opens a test alert, which the running instance closes at its next signal', async () => {
     const world = await settled();
     const before = world.subscriberSignals.given.length;
     const outcome = await world.subscriber.commandLine(['test-alert']);
     expect(outcome.exitCode).toBe(0);
-    const given = world.subscriberSignals.given.slice(before);
-    expect(given.map(kinds)).toEqual([['test-alert'], []]);
+    expect(world.subscriberSignals.given.slice(before).map(kinds)).toEqual([['test-alert']]);
+    await subscriberSignals(world);
+    expect(world.subscriberSignals.given.slice(before).map(kinds)).toEqual([['test-alert'], []]);
   });
 
-  it('leaves the alert open with what holds when something is wrong', async () => {
-    const publisherWorld = await settled();
-    await publisherWorld.savePeople({ id: 'ana', name: 'Ana' });
-    publisherWorld.subscriberStore.subscriptions.clear();
-    await publisherWorld.publisher.runners.publisher?.tick();
-    for (const wait of PERMANENT_WAITS_MS) {
-      publisherWorld.clock.advance(wait);
-      await publisherWorld.publisher.runners.publisher?.tick();
-    }
-    const before = publisherWorld.publisherSignals.given.length;
-    const outcome = await publisherWorld.publisher.commandLine(['test-alert']);
-    expect(outcome.exitCode).toBe(0);
-    expect(outcome.output).toContain('the alert stays open');
-    expect(publisherWorld.publisherSignals.given.slice(before).map(kinds)).toEqual([
+  it('never closes from the command line an alert only the running instance knows about', async () => {
+    // The running instance sees the subscription refused; the command line, another process,
+    // would not. It signals only the test situation, and the running instance keeps the alert
+    // open at its next signal.
+    const allowList: Record<string, readonly string[]> = {};
+    const world = createWorld({ signals: true, allowList });
+    expect(kinds(await subscriberSignals(world))).toEqual(['subscription-refused']);
+    const before = world.subscriberSignals.given.length;
+    await world.subscriber.commandLine(['test-alert']);
+    await subscriberSignals(world);
+    expect(world.subscriberSignals.given.slice(before).map(kinds)).toEqual([
       ['test-alert'],
-      ['queue-stopped'],
+      ['subscription-refused'],
     ]);
   });
 
@@ -441,13 +439,71 @@ describe('the command line', () => {
     const outcome = await world.subscriber.commandLine(['test-alert']);
     expect(outcome).toEqual({
       exitCode: 1,
-      output:
-        'the availability signal failed signalling the test situation: refused with 404: no such heartbeat',
+      output: 'the availability signal failed: refused with 404: no such heartbeat',
     });
   });
 });
 
+describe('a pass that lasts longer than a minute', () => {
+  it('signals while it goes on, each time it checks the lease, so a long initial copy does not silence it', async () => {
+    const world = createWorld({ signals: true });
+    await world.savePeople(
+      ...Array.from({ length: 450 }, (_, index) => ({ id: `p${index}`, name: `P${index}` })),
+    );
+    // Each page of the initial copy takes four minutes: the pass lasts much longer than one.
+    world.people.beforeEachPage = function slowPage() {
+      world.clock.advance(4 * MINUTE);
+    };
+    await world.subscriber.runners.subscriber?.tick();
+    expect(world.copy.byId.size).toBe(450);
+    expect(world.subscriberSignals.given.length).toBeGreaterThanOrEqual(4);
+  });
+});
+
+describe('when the database does not answer', () => {
+  it('signals nothing while it lasts: past the grace, the heartbeat alerts by itself', async () => {
+    const world = await settled();
+    const before = world.subscriberSignals.given.length;
+    world.subscriberStore.outage.start();
+    for (let minutes = 0; minutes < 5; minutes += 1) {
+      world.clock.advance(MINUTE);
+      await world.subscriber.runners.subscriber?.tick();
+    }
+    expect(world.subscriberSignals.given.length).toBe(before);
+    world.subscriberStore.outage.end();
+    world.clock.advance(MINUTE);
+    await world.subscriber.runners.subscriber?.tick();
+    expect(kinds(world.subscriberSignals.last())).toEqual([]);
+  });
+});
+
 describe('an application that publishes and subscribes', () => {
+  it('hands back the lease it took when it cannot take the next one', async () => {
+    const leases = new MemoryLeaseStore();
+    const clock = new ManualClock();
+    const until = new Date(clock.now().getTime() + 30_000);
+    // Another instance holds the subscriber's lease; the publisher's is free.
+    (
+      await leases.acquire('event-exchange-subscriber', 'other', until, clock.now())
+    )._unsafeUnwrap();
+    const runner = createRunner({
+      leases,
+      reporter: new RecordingReporter(),
+      clock,
+      role: 'publisher',
+      leaseNames: ['event-exchange-publisher', 'event-exchange-subscriber'],
+      holder: 'new',
+      steps: [],
+    });
+    expect((await runner.tick())._unsafeUnwrap()).toBe(false);
+    // It took the publisher's lease, missed the subscriber's, and handed the first one back.
+    expect(
+      (
+        await leases.acquire('event-exchange-publisher', 'other', until, clock.now())
+      )._unsafeUnwrap(),
+    ).toBe(true);
+  });
+
   it('runs both runners in one instance, so one instance signals what both see', async () => {
     const leases = new MemoryLeaseStore();
     const clock = new ManualClock();
