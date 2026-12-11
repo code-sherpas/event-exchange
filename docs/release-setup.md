@@ -79,7 +79,7 @@ request run the checks the merge queue needs.
 
 ## 3. npm
 
-The three packages are published under the `@code-sherpas` scope with Trusted Publishing: no
+The four packages are published under the `@code-sherpas` scope with Trusted Publishing: no
 token is stored anywhere.
 
 1. **First publish of each package.** npm lets a trusted publisher be configured only on a
@@ -88,12 +88,15 @@ token is stored anywhere.
 
    ```sh
    pnpm install --frozen-lockfile && pnpm build
-   for package in event-exchange event-exchange-postgres event-exchange-oauth2; do
+   for package in event-exchange event-exchange-postgres event-exchange-oauth2 event-exchange-heartbeat; do
      (cd packages/$package && pnpm publish --access public --no-git-checks)
    done
    ```
 
-   This publishes `0.0.0`. Check first whether npm has started accepting a trusted publisher
+   This publishes `0.0.0`. A package added later — `event-exchange-heartbeat`, on 2026-12-11 —
+   is published once the same way, on its own (`cd packages/event-exchange-heartbeat && pnpm
+publish --access public --no-git-checks`), before merging the «Version packages» pull request
+   that first includes it. Check first whether npm has started accepting a trusted publisher
    for a package that does not exist yet; if it has, skip this step.
 
 2. **Trusted publisher of each package**, at

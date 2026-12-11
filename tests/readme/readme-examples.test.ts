@@ -85,6 +85,7 @@ function compile(files: Map<string, string>): readonly string[] {
       '@code-sherpas/event-exchange': [source('event-exchange')],
       '@code-sherpas/event-exchange-postgres': [source('event-exchange-postgres')],
       '@code-sherpas/event-exchange-oauth2': [source('event-exchange-oauth2')],
+      '@code-sherpas/event-exchange-heartbeat': [source('event-exchange-heartbeat')],
     },
   };
   const host = ts.createCompilerHost(options);

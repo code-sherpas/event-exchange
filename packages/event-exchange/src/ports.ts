@@ -1,4 +1,5 @@
 import type { ResultAsync } from 'neverthrow';
+import type { Availability } from './availability.js';
 import type { EventEnvelope, LoggedEvent } from './events.js';
 import type { ErrorSummary } from './foreign-errors.js';
 import type { SchemaViolationWhere } from './schema.js';
@@ -7,8 +8,9 @@ import type { PublisherSubscription, SubscriberSubscription } from './subscripti
 /*
  * The interfaces the library needs and does not implement. Each application hands
  * them in: storage from `@code-sherpas/event-exchange-postgres`, credentials and caller
- * identification from `@code-sherpas/event-exchange-oauth2`, and the failure reporter
- * from its own error tracking.
+ * identification from `@code-sherpas/event-exchange-oauth2`, the failure reporter
+ * from its own error tracking, and the availability signal from
+ * `@code-sherpas/event-exchange-heartbeat`.
  */
 
 export interface Clock {
@@ -172,6 +174,15 @@ export type ReportedFailure =
       readonly message: string;
     }
   | {
+      /**
+       * The availability signal could not be given: refused — a URL that is wrong or no longer
+       * exists — reported at once; not answering, reported after an hour. Once per streak.
+       */
+      readonly kind: 'availability-signal-failing';
+      readonly failingSince: Date;
+      readonly lastError: string;
+    }
+  | {
       readonly kind: 'runner-failing-for-an-hour';
       readonly role: 'publisher' | 'subscriber';
       readonly failingSince: Date;
@@ -265,6 +276,26 @@ export interface FailureOrigin {
  */
 export interface FailureReporter {
   report(failure: ReportedFailure, origin?: FailureOrigin): void;
+}
+
+// ---------------------------------------------------------------- availability
+
+export type AvailabilitySignalFailure =
+  /** No answer, a timeout, a server error: the next signal tries again. */
+  | { readonly kind: 'unreachable'; readonly message: string }
+  /** It answered with a refusal: the signal is misconfigured, and retrying will not fix it. */
+  | { readonly kind: 'refused'; readonly status: number; readonly message: string };
+
+/**
+ * Tells the outside world whether this application's event exchange needs a person. The
+ * library calls it about once a minute from the one instance that runs its runners, with the
+ * whole availability every time: an implementation keeps nothing between calls. A situation
+ * that is no longer in the availability has cleared, and whoever watches the signal closes
+ * the alert for it. Not calling it for long enough — the application or its runner down —
+ * is itself a reason to alert, for whoever watches.
+ */
+export interface AvailabilitySignal {
+  signal(availability: Availability): ResultAsync<void, AvailabilitySignalFailure>;
 }
 
 // ---------------------------------------------------------------- storage

@@ -10,11 +10,12 @@ It implements the standard
 [Application Collaboration](https://github.com/code-sherpas/software-development-standards/blob/main/application-collaboration.md).
 This repository holds its technical documentation: how to install it, configure it and run it.
 
-| Package                                                                     | What it is                                                                                                                                     |
-| --------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`@code-sherpas/event-exchange`](packages/event-exchange)                   | The core: recording, delivering, receiving, processing, the initial copy, retries, the HTTP routes and the command line. It knows no provider. |
-| [`@code-sherpas/event-exchange-postgres`](packages/event-exchange-postgres) | Storage in PostgreSQL, in a schema of its own, with SQL only: the application runs it through its own client.                                  |
-| [`@code-sherpas/event-exchange-oauth2`](packages/event-exchange-oauth2)     | Authentication between applications with OAuth 2.0 client credentials, with a preset for Auth0.                                                |
+| Package                                                                       | What it is                                                                                                                                     |
+| ----------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`@code-sherpas/event-exchange`](packages/event-exchange)                     | The core: recording, delivering, receiving, processing, the initial copy, retries, the HTTP routes and the command line. It knows no provider. |
+| [`@code-sherpas/event-exchange-postgres`](packages/event-exchange-postgres)   | Storage in PostgreSQL, in a schema of its own, with SQL only: the application runs it through its own client.                                  |
+| [`@code-sherpas/event-exchange-oauth2`](packages/event-exchange-oauth2)       | Authentication between applications with OAuth 2.0 client credentials, with a preset for Auth0.                                                |
+| [`@code-sherpas/event-exchange-heartbeat`](packages/event-exchange-heartbeat) | The availability signal as a heartbeat, once a minute: what alerts when something needs a person, and resolves itself when it no longer does.  |
 
 The transition tables and every operation's outcomes are in [docs/state-model.md](docs/state-model.md).
 
@@ -60,7 +61,7 @@ runner ── POST {subscriber}/v1/deliveries  ─────────▶   
 ## Installing
 
 ```sh
-pnpm add @code-sherpas/event-exchange @code-sherpas/event-exchange-postgres @code-sherpas/event-exchange-oauth2 neverthrow
+pnpm add @code-sherpas/event-exchange @code-sherpas/event-exchange-postgres @code-sherpas/event-exchange-oauth2 @code-sherpas/event-exchange-heartbeat neverthrow
 ```
 
 Node 22 or later. The packages are built as ES modules and as CommonJS.
@@ -122,6 +123,7 @@ export const eventExchangeDatabase: PostgresDatabase<Transaction> = {
 import { ResultAsync, type Result } from 'neverthrow';
 import {
   createEventExchange,
+  type AvailabilitySignal,
   type ConfigurationError,
   type DumpPage,
   type DumpReadFailure,
@@ -137,6 +139,10 @@ import {
   createJwtCallerIdentifier,
   type InvalidKey,
 } from '@code-sherpas/event-exchange-oauth2';
+import {
+  createHeartbeatSignal,
+  type HeartbeatConfigurationError,
+} from '@code-sherpas/event-exchange-heartbeat';
 import { userChangedV1, userDeletedV1 } from '@code-sherpas/identity-web-service-events';
 import { environment } from '../environment.js';
 import { errorTrackingReporter } from './reporter.js';
@@ -170,8 +176,17 @@ function readUsersPage(page: {
 
 export function createIdentityEventExchange(): Result<
   EventExchange<Transaction>,
-  InvalidKey | ConfigurationError
+  InvalidKey | HeartbeatConfigurationError | ConfigurationError
 > {
+  // Where it says, once a minute, whether anything needs a person: see «Alerts».
+  return createHeartbeatSignal({ url: environment.EVENT_EXCHANGE_HEARTBEAT_URL }).andThen(
+    (availability) => createIdentityExchangeSignallingTo(availability),
+  );
+}
+
+function createIdentityExchangeSignallingTo(
+  availability: AvailabilitySignal,
+): Result<EventExchange<Transaction>, InvalidKey | ConfigurationError> {
   return createClientCredentialsProvider({
     issuer: environment.AUTH0_ISSUER,
     clientId: environment.EVENT_EXCHANGE_CLIENT_ID,
@@ -192,6 +207,7 @@ export function createIdentityEventExchange(): Result<
       }),
       credentials,
       reporter: errorTrackingReporter, // see «What is reported»
+      availability,
       leases: createPostgresLeaseStore(eventExchangeDatabase.pool),
       publisher: {
         eventTypes: [
@@ -710,6 +726,7 @@ process.exit(exitCode);
 event-exchange status                      every queue: state, pending, the oldest, the last error
 event-exchange resume <subscription-id>    resume a stopped queue; it is retried at once
 event-exchange unsubscribe <subscription-id>
+event-exchange test-alert                  open a test alert, then close it (see «Alerts»)
 ```
 
 It exits with 0 when the command did what it says; 1 when it was refused, or the database or
@@ -796,6 +813,55 @@ handed.
 
 An application taken off the list for good must also be unsubscribed (`unsubscribe <id>`):
 until then, the log keeps every event its subscription has not accepted.
+
+### Alerts
+
+Reporting tells error tracking; an alert tells a person, and closes itself once nothing needs
+them. Each application gives the library an `AvailabilitySignal`, and once a minute the runner
+of the instance that holds the lease — one per application — signals the whole availability:
+`available`, or `unavailable` with every situation that holds. Five situations open an alert,
+and each clears when its condition does:
+
+| Situation              | Where                                      | Opens                                                                   | Clears                   |
+| ---------------------- | ------------------------------------------ | ----------------------------------------------------------------------- | ------------------------ |
+| `queue-stopped`        | where the queue stopped                    | a delivery or a processing queue stops                                  | it is resumed, and moves |
+| `failing-for-an-hour`  | where it is retried                        | a delivery, a processing or subscribing at start has failed for an hour | it recovers              |
+| `credentials-rejected` | the application whose credentials they are | another application, or the provider, refuses them                      | a call there succeeds    |
+| `subscription-refused` | the subscriber                             | the publisher refuses a declared subscription                           | it is accepted           |
+| `initial-copy-stuck`   | the publisher                              | a subscription has been in initial copy for 24 hours                    | it activates             |
+
+Retries, failures shorter than an hour and the calls an application refuses open nothing.
+
+`createHeartbeatSignal({ url })`, from `@code-sherpas/event-exchange-heartbeat`, signals to a
+heartbeat: `GET <url>` while the application is available, `POST <url>/fail` with every
+situation in words while it is not. The heartbeat opens an incident on the first failure, keeps
+it open, and resolves it on the next `GET`. It also opens one when nothing arrives within its
+period and grace: that is how an application, or its runner, that is down alerts. Better
+Stack's heartbeats work that way, on its free plan; so do others that read `<url>` and
+`<url>/fail`. With Better Stack:
+
+1. **Heartbeats → Create heartbeat**, one per application, named
+   `<application> · event-exchange`: expected **every minute**, with a **grace period** longer
+   than a deploy — 20 minutes, for instance — and on-call settings that reach the channel your
+   alerts go to.
+2. Copy its URL into the application's environment as a secret, for instance
+   `EVENT_EXCHANGE_HEARTBEAT_URL`. Whoever has it can open and resolve its incidents, so the
+   library never writes it in a failure, a report or a log.
+3. Run `event-exchange test-alert` in the application's shell: it opens an incident and resolves
+   it.
+
+The signal is given from the first step of a runner's pass, so it says what the passes before it
+left, and it is given only by the instance that holds the lease. An application that publishes
+and subscribes holds both leases in one instance, so the signal sees both roles. What only the
+instance that runs knows — a subscription refused at start, credentials refused — is seen again
+by the instance that takes over after a deploy at its first attempt. A database that does not
+answer stops the runner, and with it the signal: past the heartbeat's grace, that alerts as a
+heartbeat missed.
+
+A signal that is refused — a wrong URL, a heartbeat deleted — is reported at once as
+`availability-signal-failing`, and one that is not answered is reported once it has lasted an
+hour; either way, once per streak, and the runner goes on. Leave `availability` out in tests and
+local development: nothing is signalled.
 
 ## Testing an application
 

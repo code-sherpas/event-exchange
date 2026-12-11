@@ -1,5 +1,6 @@
 import { ResultAsync, okAsync } from 'neverthrow';
-import type { CallFailure, Clock, StoreFailure } from './ports.js';
+import type { AvailabilitySignalFailure, CallFailure, Clock, StoreFailure } from './ports.js';
+import type { AvailabilityBeat } from './beat.js';
 import type { Publisher, PublisherSubscriptionReport } from './publisher.js';
 import type { Subscriber, SubscriberSubscriptionReport } from './subscriber.js';
 import { systemClock } from './defaults.js';
@@ -12,6 +13,8 @@ import { describeError } from './foreign-errors.js';
  *   status                  every queue: its state, what is pending, the oldest, the last error
  *   resume <subscription>   resumes a stopped queue and retries it at once
  *   unsubscribe <subscription>
+ *   test-alert              signals a test situation, then the real availability, so an alert
+ *                           opens and closes where the application's alerts arrive
  */
 
 export interface CommandLineOutcome {
@@ -22,6 +25,8 @@ export interface CommandLineOutcome {
 export interface CommandLineConfig {
   readonly publisher?: Publisher<any>;
   readonly subscriber?: Subscriber;
+  /** The application's availability signal, when it has one. */
+  readonly availability?: AvailabilityBeat;
   readonly clock?: Clock;
 }
 
@@ -30,6 +35,7 @@ const USAGE = [
   '  status                       the state of every queue',
   '  resume <subscription-id>     resume a stopped queue',
   '  unsubscribe <subscription-id>',
+  '  test-alert                   open a test alert, then close it',
 ].join('\n');
 
 function age(since: Date | undefined, now: Date): string {
@@ -103,8 +109,13 @@ function describeSubscriberLine(report: SubscriberSubscriptionReport, now: Date)
   ].join('\n');
 }
 
-function failed(failure: StoreFailure | CallFailure): CommandLineOutcome {
+function failed(failure: StoreFailure | CallFailure | SignalNotGiven): CommandLineOutcome {
   switch (failure.kind) {
+    case 'signal-not-given':
+      return {
+        exitCode: 1,
+        output: `the availability signal failed ${failure.step}: ${describeSignalFailure(failure.failure)}`,
+      };
     case 'store-failure':
       return {
         exitCode: 1,
@@ -117,6 +128,71 @@ function failed(failure: StoreFailure | CallFailure): CommandLineOutcome {
     case 'refused':
       return { exitCode: 1, output: `the publisher refused: ${failure.code}: ${failure.message}` };
   }
+}
+
+/** The availability signal failed, at the test situation or at the real availability after it. */
+type SignalNotGiven = {
+  readonly kind: 'signal-not-given';
+  readonly step: 'signalling the test situation' | 'signalling the availability after it';
+  readonly failure: AvailabilitySignalFailure;
+};
+
+function describeSignalFailure(failure: AvailabilitySignalFailure): string {
+  switch (failure.kind) {
+    case 'unreachable':
+      return failure.message;
+    case 'refused':
+      return `refused with ${failure.status}: ${failure.message}`;
+  }
+}
+
+function testAlert(
+  availability: AvailabilityBeat,
+  now: Date,
+): ResultAsync<CommandLineOutcome, StoreFailure | SignalNotGiven> {
+  return (
+    availability
+      .current()
+      .andThen((before) =>
+        availability
+          .give({
+            kind: 'unavailable',
+            application: before.application,
+            situations: [{ kind: 'test-alert', requestedAt: now }],
+          })
+          .mapErr((failure): SignalNotGiven => ({
+            kind: 'signal-not-given',
+            step: 'signalling the test situation',
+            failure,
+          })),
+      )
+      // Worked out again, so what is signalled last is what holds now.
+      .andThen(() => availability.current())
+      .andThen((after) =>
+        availability
+          .give(after)
+          .mapErr((failure): SignalNotGiven => ({
+            kind: 'signal-not-given',
+            step: 'signalling the availability after it',
+            failure,
+          }))
+          .map((): CommandLineOutcome => {
+            switch (after.kind) {
+              case 'available':
+                return {
+                  exitCode: 0,
+                  output:
+                    'signalled a test situation, then «available»: the test alert opens and closes',
+                };
+              case 'unavailable':
+                return {
+                  exitCode: 0,
+                  output: `signalled a test situation, then the ${after.situations.length} situation(s) that hold now: the alert stays open for them (see status)`,
+                };
+            }
+          }),
+      )
+  );
 }
 
 type Change =
@@ -183,11 +259,11 @@ export function runCommandLine(
     );
   }
 
-  const known = ['status', 'resume', 'unsubscribe'] as const;
+  const known = ['status', 'resume', 'unsubscribe', 'test-alert'] as const;
   type Command = (typeof known)[number];
   if (!(known as readonly (string | undefined)[]).includes(command))
     return Promise.resolve({ exitCode: 2, output: USAGE });
-  let outcome: ResultAsync<CommandLineOutcome, StoreFailure | CallFailure>;
+  let outcome: ResultAsync<CommandLineOutcome, StoreFailure | CallFailure | SignalNotGiven>;
   switch (command as Command) {
     case 'status': {
       const now = clock.now();
@@ -222,6 +298,14 @@ export function runCommandLine(
         publisher: (own) => own.unsubscribe(id),
         subscriber: (own) => own.unsubscribe(id),
       }).map((change) => reportChange(id, change, 'unsubscribed, with everything it had pending'));
+      break;
+    case 'test-alert':
+      if (config.availability === undefined)
+        return Promise.resolve({
+          exitCode: 1,
+          output: 'no availability signal is configured in this application',
+        });
+      outcome = testAlert(config.availability, clock.now());
       break;
   }
   return outcome.match(

@@ -180,6 +180,25 @@ const whereReported: { readonly [Kind in ReportedFailure['kind']]: readonly Row[
       },
     },
   ],
+  'availability-signal-failing': [
+    {
+      site: 'the subscriber, signalling its availability',
+      async arrange(errorTracking) {
+        const world = createWorld({ errorTracking, signals: true });
+        world.subscriberSignals.answer = { kind: 'refused', status: 404, message: 'not found' };
+        return world;
+      },
+      provoke: subscriberPass,
+      reporter: (world) => world.subscriberReporter,
+      then(world) {
+        // The pass went on past the signal: it subscribed.
+        expect(world.subscriberSignals.given).toHaveLength(1);
+        expect(world.subscriber.subscriber?.subscribingStates().get(PUBLISHER)).toMatchObject({
+          kind: 'subscribed',
+        });
+      },
+    },
+  ],
   'subscriber-no-longer-authorized': [
     {
       site: 'the publisher, before delivering',

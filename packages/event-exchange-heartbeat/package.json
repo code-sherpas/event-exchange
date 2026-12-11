@@ -1,0 +1,51 @@
+{
+  "name": "@code-sherpas/event-exchange-heartbeat",
+  "version": "0.0.0",
+  "description": "The availability signal for @code-sherpas/event-exchange, as a heartbeat: once a minute, a GET to the heartbeat's URL while nothing needs a person, and a POST to its /fail with what does. Works with Better Stack's heartbeats, and any that read <url> and <url>/fail the same way.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/code-sherpas/event-exchange.git",
+    "directory": "packages/event-exchange-heartbeat"
+  },
+  "homepage": "https://github.com/code-sherpas/event-exchange#readme",
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "type": "module",
+  "main": "./dist/cjs/index.js",
+  "types": "./dist/cjs/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/esm/index.d.ts",
+        "default": "./dist/esm/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.ts",
+        "default": "./dist/cjs/index.js"
+      }
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "bash ../../scripts/build-package.sh",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "peerDependencies": {
+    "@code-sherpas/event-exchange": "workspace:>=0.1.0 <1.0.0",
+    "neverthrow": "^8.2.0"
+  },
+  "devDependencies": {
+    "@code-sherpas/event-exchange": "workspace:^",
+    "neverthrow": "^8.2.0"
+  }
+}
