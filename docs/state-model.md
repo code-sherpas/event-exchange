@@ -399,9 +399,12 @@ processing an event and deleting it from the inbox commit together; nothing is e
 
 Decided by David on 2026-12-11 (decisions 18 and 19 of ALEXANDRIA-684, as changed that day):
 each application signals its whole availability once a minute to its `AvailabilitySignal` — a
-heartbeat, with `@code-sherpas/event-exchange-heartbeat` — from the first step of the pass of
-the runner that holds the lease: the subscriber's runner when the application subscribes, the
-publisher's otherwise. The availability is `available`, or `unavailable` with every situation
+heartbeat, with `@code-sherpas/event-exchange-heartbeat` — from the runner that holds the
+lease: the subscriber's runner when the application subscribes, the publisher's otherwise. It
+signals at the start of each pass, and again each time a long pass checks the lease, before each
+batch, page or event, so a large initial copy does not silence it. A single step — one handler —
+that lasts longer than the heartbeat's grace does silence it, and the heartbeat alerts as down
+until the next signal. The availability is `available`, or `unavailable` with every situation
 that holds; each situation is worked out from what the library holds at that moment, so it
 clears by itself once its condition no longer holds. The types are in
 `packages/event-exchange/src/availability.ts`; the cells, in `availability.test.ts`, and end to
