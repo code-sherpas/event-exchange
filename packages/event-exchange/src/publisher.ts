@@ -28,6 +28,11 @@ import {
 import { currentTraceparent } from './trace.js';
 import { noLeaseRequired, systemClock, randomIds } from './defaults.js';
 import { report } from './reporting.js';
+import {
+  CredentialRejections,
+  publisherSituations,
+  type AvailabilitySituation,
+} from './availability.js';
 
 export type DumpReadFailure = { readonly kind: 'dump-read-failure'; readonly cause: unknown };
 
@@ -197,6 +202,13 @@ export interface Publisher<Transaction> {
     StoreFailure
   >;
   unsubscribe(id: string): ResultAsync<'deleted' | 'not-found', StoreFailure>;
+  /**
+   * What in this publisher needs a person now: every stopped delivery, every delivery failing
+   * for an hour, every subscription in initial copy for 24 hours, and the subscribers that
+   * refused this application's credentials and have not accepted a delivery since — as this
+   * instance has seen it.
+   */
+  availability(): ResultAsync<readonly AvailabilitySituation[], StoreFailure>;
 }
 
 const DEFAULT_BATCH_SIZE = MAX_BATCH_SIZE;
@@ -273,6 +285,7 @@ function buildPublisher<Transaction>(config: PublisherConfig<Transaction>): Publ
   const retentionMs = config.retentionMs ?? DEFAULT_RETENTION_MS;
   const eventTypes = new Map(config.eventTypes.map((declared) => [declared.type, declared]));
   const listeners: Array<() => void> = [];
+  const credentialRejections = new CredentialRejections();
 
   function prepare(event: EventToRecord): ResultAsync<EventToAppend, RecordFailure> {
     const declared = eventTypes.get(event.type);
@@ -628,6 +641,7 @@ function buildPublisher<Transaction>(config: PublisherConfig<Transaction>): Publ
             { subscriptionId: subscription.id, events: events.map(toEnvelope) },
           )
           .andThen(({ acceptedUpTo }) => {
+            credentialRejections.succeeded(subscription.subscriber);
             // A subscriber cannot accept what it was not sent.
             const accepted = Math.min(acceptedUpTo, last.position);
             if (accepted <= subscription.acceptedUpTo)
@@ -667,6 +681,11 @@ function buildPublisher<Transaction>(config: PublisherConfig<Transaction>): Publ
                   message: `refused with ${failure.status} ${failure.code}: ${failure.message}`,
                 });
               case 'credentials-rejected':
+                credentialRejections.rejected(
+                  subscription.subscriber,
+                  failure.message,
+                  clock.now(),
+                );
                 report(reporter, {
                   kind: 'credentials-rejected',
                   towards: subscription.subscriber,
@@ -823,6 +842,25 @@ function buildPublisher<Transaction>(config: PublisherConfig<Transaction>): Publ
     });
   }
 
+  function availability(): ResultAsync<readonly AvailabilitySituation[], StoreFailure> {
+    return store.listSubscriptions().map((subscriptions) => {
+      const now = clock.now();
+      const subscribers = new Set(subscriptions.map((subscription) => subscription.subscriber));
+      // A rejection towards an application that no longer has a subscription can never clear:
+      // nothing will call it again.
+      const rejections = credentialRejections
+        .situations()
+        .filter(
+          (situation) =>
+            situation.kind === 'credentials-rejected' && subscribers.has(situation.towards),
+        );
+      return [
+        ...subscriptions.flatMap((subscription) => publisherSituations(subscription, now)),
+        ...rejections,
+      ];
+    });
+  }
+
   return {
     application: config.application,
     record,
@@ -840,5 +878,6 @@ function buildPublisher<Transaction>(config: PublisherConfig<Transaction>): Publ
     status,
     resume,
     unsubscribe: (id) => store.deleteSubscription(id),
+    availability,
   };
 }

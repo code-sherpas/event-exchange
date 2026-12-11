@@ -8,8 +8,10 @@ each cell has its test, named after it, in `publisher-subscription.test.ts`,
 `subscriber-inbox.test.ts`, and each outcome in `outcomes.test.ts`.
 
 **Alerts.** Where a cell says _reported_, the library reports to the application's error
-tracking through its `FailureReporter`. Opening and resolving an alert for those cells is not
-built yet; until it is, _reported_ is all that happens.
+tracking through its `FailureReporter`. The cells that also need a person — a queue stopped, a
+queue failing for an hour, credentials refused, a subscription refused at start, an initial copy
+stuck for 24 hours — alert as well, through the application's `AvailabilitySignal`, and the alert
+clears when the cell's condition does: see «Availability», below.
 
 **A reporter that fails stops nothing.** Every cell that reports hands the failure to the
 `FailureReporter` the same way, through `report` in `packages/event-exchange/src/reporting.ts`
@@ -393,11 +395,60 @@ processing an event and deleting it from the inbox commit together; nothing is e
 - **Start**: refused while a type no longer published still has subscriptions, naming the
   subscribers.
 
+## Availability
+
+Decided by David on 2026-12-11 (decisions 18 and 19 of ALEXANDRIA-684, as changed that day):
+each application signals its whole availability once a minute to its `AvailabilitySignal` — a
+heartbeat, with `@code-sherpas/event-exchange-heartbeat` — from the first step of the pass of
+the runner that holds the lease: the subscriber's runner when the application subscribes, the
+publisher's otherwise. The availability is `available`, or `unavailable` with every situation
+that holds; each situation is worked out from what the library holds at that moment, so it
+clears by itself once its condition no longer holds. The types are in
+`packages/event-exchange/src/availability.ts`; the cells, in `availability.test.ts`, and end to
+end, against a heartbeat over HTTP, in `tests/e2e/availability.test.ts`.
+
+| Situation              | Holds while                                                                                                                                                          | Worked out from                                                      |
+| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| `queue-stopped`        | a delivery (publisher) or a processing (subscriber) is stopped                                                                                                       | the stored subscription                                              |
+| `failing-for-an-hour`  | a delivery or a processing has been retrying for an hour or more; or a declared subscription has failed for an hour or more, for any other reason than the two below | the stored subscription; this instance's subscribing state           |
+| `credentials-rejected` | the last delivery to a subscriber that still has a subscription, or the last attempt to subscribe, had this application's credentials refused                        | what this instance saw delivering; this instance's subscribing state |
+| `subscription-refused` | the publisher refused a declared subscription in this streak, until it is accepted                                                                                   | this instance's subscribing state                                    |
+| `initial-copy-stuck`   | a subscription has been in initial copy for 24 hours or more                                                                                                         | the stored subscription                                              |
+
+Nothing else alerts: a retry, a failure shorter than an hour, a call this application refused,
+the events a subscription discarded (there is no condition that could clear), a request
+`nodeListener` could not answer.
+
+| What happens ↓                                                           | What is signalled                                                                       |
+| ------------------------------------------------------------------------ | --------------------------------------------------------------------------------------- |
+| A minute has gone by since the last signal, and the pass holds the lease | The availability as it stands                                                           |
+| Less than a minute                                                       | Nothing                                                                                 |
+| The pass does not hold the lease                                         | Nothing: the instance that holds it signals                                             |
+| The database does not answer                                             | Nothing, while it lasts: past the heartbeat's grace, the heartbeat alerts by itself     |
+| No `availability` is configured                                          | Nothing, ever (tests and local development)                                             |
+| `test-alert`, from the command line                                      | `unavailable` with a `test-alert`, then the availability as it stands, worked out again |
+
+**Who signals.** The runner that holds the lease, so one instance per application signals and it
+never contradicts another. An application that publishes and subscribes gives both of its
+runners both leases, as one holder, taken in order, so they always run in the same instance; an
+instance that cannot take every lease hands back the ones it took and runs nothing. What only
+that instance knows — subscribing refused, credentials refused — is lost when another instance
+takes over, after a deploy, until its first attempt finds it again: the alert can resolve and
+open again in between.
+
+**Outcomes of signalling.** Given; refused by the signal (a wrong URL, a heartbeat deleted):
+reported at once as `availability-signal-failing`, once per streak; no answer, a timeout, a
+server error, or a signal that throws: reported once it has lasted an hour, once per streak.
+Either way the pass goes on, and the next minute signals again; a signal given starts a new
+streak. From the command line, `test-alert` exits 1 when no signal is configured, or naming the
+step and the failure when the signal fails; it exits 0 having signalled both.
+
 ## Time
 
 | Event                                                                                                                      | Effect                                                                                       |
 | -------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| A queue has failed for an hour                                                                                             | Reported once per failing streak                                                             |
+| A queue has failed for an hour                                                                                             | Reported once per failing streak; signalled as `failing-for-an-hour` until it recovers       |
+| A minute has gone by since the last availability signal                                                                    | The availability is signalled again, by the instance that holds the lease                    |
 | A subscription has been in initial copy for 24 hours                                                                       | Reported once                                                                                |
 | An event accepted by every subscription of its type is older than the retention (`retentionMs`, 30 days unless configured) | Deleted by the daily job, so up to a day later; one some subscription has not accepted stays |
 | A token is within 5 minutes of expiring                                                                                    | Renewed instead of used                                                                      |

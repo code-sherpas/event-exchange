@@ -6,6 +6,7 @@ import { z } from 'zod';
 import {
   createEventExchange,
   handle,
+  type AvailabilitySignal,
   type EventExchange,
   type EventToRecord,
 } from '@code-sherpas/event-exchange';
@@ -284,6 +285,8 @@ export async function startCopy(
      * throws escapes the handler, as in an application with that bug.
      */
     readonly failedWrites?: 'declared' | 'not-expected';
+    /** Where it signals its availability: nowhere when left out. */
+    readonly availability?: AvailabilitySignal;
   } = {},
 ): Promise<CopyApplication> {
   const db = await createTestDatabase();
@@ -373,6 +376,7 @@ export async function startCopy(
     ),
     reporter,
     leases: createPostgresLeaseStore(db.database.pool),
+    ...(options.availability === undefined ? {} : { availability: options.availability }),
     clock: common.clock,
     httpTimeoutMs: 2000,
     ...(options.maxRequestBodyBytes === undefined

@@ -37,6 +37,7 @@ import { noLeaseRequired, systemClock } from './defaults.js';
 import type { ConfigurationError } from './publisher.js';
 import { report } from './reporting.js';
 import { describeError } from './foreign-errors.js';
+import { subscriberSituations, type AvailabilitySituation } from './availability.js';
 
 /** What a handler receives: the state of one aggregate, from an event or from the initial copy. */
 export interface ReceivedState<Data> {
@@ -150,7 +151,10 @@ export type SubscribingState =
       readonly nextAttemptAt: Date;
       readonly attempts: number;
       readonly lastError: string | undefined;
+      /** Whether the publisher refused the subscription in this streak: it alerts until accepted. */
       readonly refusalReported: boolean;
+      /** Whether the last attempt failed because this application's credentials were refused. */
+      readonly credentialsRejected: boolean;
       readonly longFailureReported: boolean;
     };
 
@@ -178,6 +182,53 @@ export interface Subscriber {
     id: string,
   ): ResultAsync<'resumed' | 'not-found' | 'not-stopped' | 'changed-meanwhile', StoreFailure>;
   unsubscribe(id: string): ResultAsync<'deleted' | 'not-found', StoreFailure | CallFailure>;
+  /**
+   * What in this subscriber needs a person now: every stopped inbox, every inbox failing for
+   * an hour, and every declared subscription that is not confirmed because the publisher
+   * refuses it, refuses this application's credentials, or has failed for an hour — as this
+   * instance has seen it.
+   */
+  availability(): ResultAsync<readonly AvailabilitySituation[], StoreFailure>;
+}
+
+/** The situations of a declared subscription while it is subscribed to, in this instance. */
+export function subscribingSituations(
+  publisher: string,
+  state: SubscribingState,
+  now: Date,
+): readonly AvailabilitySituation[] {
+  switch (state.kind) {
+    case 'subscribed':
+      return [];
+    case 'pending': {
+      const { failingSince, lastError } = state;
+      // Not failing yet: it has not been tried, or it has only ever lost the lease.
+      if (failingSince === undefined || lastError === undefined) return [];
+      const situations: AvailabilitySituation[] = [];
+      if (state.refusalReported)
+        situations.push({
+          kind: 'subscription-refused',
+          publisher,
+          since: failingSince,
+          lastError,
+        });
+      if (state.credentialsRejected)
+        situations.push({
+          kind: 'credentials-rejected',
+          towards: publisher,
+          since: failingSince,
+          lastError,
+        });
+      if (situations.length === 0 && now.getTime() - failingSince.getTime() >= LONG_FAILURE_MS)
+        situations.push({
+          kind: 'failing-for-an-hour',
+          queue: { kind: 'subscribing', publisher },
+          since: failingSince,
+          lastError,
+        });
+      return situations;
+    }
+  }
 }
 
 const DEFAULT_DUMP_PAGE_SIZE = 100;
@@ -327,6 +378,7 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
         attempts: 0,
         lastError: undefined,
         refusalReported: false,
+        credentialsRejected: false,
         longFailureReported: false,
       },
     ]),
@@ -651,6 +703,7 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
       attempts,
       lastError: message,
       refusalReported,
+      credentialsRejected: failure.kind === 'credentials-rejected',
       longFailureReported,
     };
   }
@@ -1074,6 +1127,16 @@ function buildSubscriber<Transaction>(config: SubscriberConfig<Transaction>): Su
     application: config.application,
     ensureSubscribed,
     subscribingStates: () => subscribing,
+    availability: () =>
+      store.listSubscriptions().map((subscriptions) => {
+        const now = clock.now();
+        return [
+          ...subscriptions.flatMap((subscription) => subscriberSituations(subscription, now)),
+          ...[...subscribing].flatMap(([publisher, state]) =>
+            subscribingSituations(publisher, state, now),
+          ),
+        ];
+      }),
     receive,
     processPending,
     onReceived: (listener) => {

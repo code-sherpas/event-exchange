@@ -88,6 +88,13 @@ export {
 } from './subscriptions.js';
 export { continueTrace, currentTraceparent } from './trace.js';
 export {
+  availabilityOf,
+  type Availability,
+  type AvailabilitySituation,
+  type QueueReference,
+} from './availability.js';
+export { AVAILABILITY_SIGNAL_EVERY_MS } from './beat.js';
+export {
   MAX_GATHERED_ERRORS,
   describeError,
   redactError,

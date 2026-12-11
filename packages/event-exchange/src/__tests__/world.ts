@@ -2,7 +2,8 @@ import { errAsync, okAsync, type ResultAsync } from 'neverthrow';
 import { z } from 'zod';
 import { createEventExchange, type EventExchange } from '../exchange.js';
 import type { DumpReader, EventToRecord } from '../publisher.js';
-import type { ReportedFailure } from '../ports.js';
+import type { AvailabilitySignal, AvailabilitySignalFailure, ReportedFailure } from '../ports.js';
+import type { Availability } from '../availability.js';
 import type { StandardSchemaV1 } from '../schema.js';
 import { handle, type HandlerFailure, type SubscribedEventType } from '../subscriber.js';
 import {
@@ -214,6 +215,22 @@ export class Copy {
   );
 }
 
+/** Where an application's availability goes, as a heartbeat would receive it. */
+export class Signals implements AvailabilitySignal {
+  readonly given: Availability[] = [];
+  /** How the heartbeat answers: left alone, it takes every signal. */
+  answer: 'takes it' | AvailabilitySignalFailure = 'takes it';
+
+  signal(availability: Availability) {
+    this.given.push(availability);
+    return this.answer === 'takes it' ? okAsync(undefined) : errAsync(this.answer);
+  }
+
+  last(): Availability | undefined {
+    return this.given[this.given.length - 1];
+  }
+}
+
 export interface World {
   readonly clock: ManualClock;
   readonly network: InMemoryNetwork;
@@ -223,6 +240,9 @@ export interface World {
   readonly subscriberStore: MemorySubscriberStore;
   readonly people: People;
   readonly copy: Copy;
+  /** What each application signalled, when the world was created with `signals`. */
+  readonly publisherSignals: Signals;
+  readonly subscriberSignals: Signals;
   readonly publisher: EventExchange<MemoryTransaction>;
   /** The subscriber now running: `restartSubscriber` replaces it. */
   readonly subscriber: EventExchange<MemoryTransaction>;
@@ -251,6 +271,8 @@ export function createWorld(
     readonly initialCopy?: boolean;
     /** Both applications' error tracking: left out, it records. */
     readonly errorTracking?: ErrorTracking;
+    /** Whether both applications signal their availability: left out, neither does. */
+    readonly signals?: boolean;
     /** The schema of `person.changed.v1` each application validates with: `personChanged` when left out. */
     readonly personChangedSchema?: {
       readonly publisher?: StandardSchemaV1<unknown, Person>;
@@ -267,6 +289,8 @@ export function createWorld(
   const people = new People();
   const copy = new Copy(options.personChangedSchema?.subscriber);
   const known = [PUBLISHER, SUBSCRIBER, OUTSIDER];
+  const publisherSignals = new Signals();
+  const subscriberSignals = new Signals();
 
   const publisher = createEventExchange<MemoryTransaction>({
     application: PUBLISHER,
@@ -275,6 +299,7 @@ export function createWorld(
     credentials: testCredentials(PUBLISHER),
     reporter: publisherReporter,
     leases: new MemoryLeaseStore(),
+    ...(options.signals === true ? { availability: publisherSignals } : {}),
     clock,
     fetch: network.fetch,
     publisher: {
@@ -301,6 +326,7 @@ export function createWorld(
       credentials: testCredentials(SUBSCRIBER),
       reporter: subscriberReporter,
       leases: new MemoryLeaseStore(),
+      ...(options.signals === true ? { availability: subscriberSignals } : {}),
       clock,
       fetch: network.fetch,
       subscriber: {
@@ -350,6 +376,8 @@ export function createWorld(
     subscriberStore,
     people,
     copy,
+    publisherSignals,
+    subscriberSignals,
     publisher,
     get subscriber() {
       return subscriber;

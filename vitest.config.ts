@@ -11,6 +11,7 @@ const alias = {
   ),
   '@code-sherpas/event-exchange-postgres': source('event-exchange-postgres'),
   '@code-sherpas/event-exchange-oauth2': source('event-exchange-oauth2'),
+  '@code-sherpas/event-exchange-heartbeat': source('event-exchange-heartbeat'),
   '@code-sherpas/event-exchange': source('event-exchange'),
 };
 

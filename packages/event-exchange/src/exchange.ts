@@ -1,5 +1,6 @@
 import { ResultAsync, err, ok, okAsync, type Result } from 'neverthrow';
 import type {
+  AvailabilitySignal,
   CallerIdentifier,
   Clock,
   CredentialProvider,
@@ -33,6 +34,8 @@ import {
 } from './http/node.js';
 import { joinUrl, routes } from './http/routes.js';
 import { runCommandLine, type CommandLineOutcome } from './cli.js';
+import { createAvailabilityBeat } from './beat.js';
+import { randomIds, systemClock } from './defaults.js';
 
 export interface EventExchangeConfig<Transaction> {
   /** This application's name, as Application Type Names gives it. */
@@ -43,6 +46,12 @@ export interface EventExchangeConfig<Transaction> {
   readonly credentials: CredentialProvider;
   readonly reporter: FailureReporter;
   readonly leases: LeaseStore;
+  /**
+   * Where this application says, once a minute, whether its event exchange needs a person —
+   * `createHeartbeatSignal` from `@code-sherpas/event-exchange-heartbeat`. Left out, nothing is
+   * signalled: for tests and local development. Decided by David on 2026-12-11.
+   */
+  readonly availability?: AvailabilitySignal;
   readonly publisher?: {
     readonly eventTypes: readonly PublishedEventType[];
     readonly allowList: Readonly<Record<string, readonly string[]>>;
@@ -177,20 +186,47 @@ export function createEventExchange<Transaction>(
     subscriber = created.value;
   }
 
+  const beat =
+    config.availability === undefined
+      ? undefined
+      : createAvailabilityBeat({
+          application: config.application,
+          signal: config.availability,
+          reporter: config.reporter,
+          clock: config.clock ?? systemClock,
+          situations: [
+            ...(publisher === undefined ? [] : [publisher.availability]),
+            ...(subscriber === undefined ? [] : [subscriber.availability]),
+          ],
+        });
+  // An application that publishes and subscribes runs both runners in the same instance —
+  // both hold both leases, as one holder — so the one that signals sees what both see.
+  const playsBothRoles = publisher !== undefined && subscriber !== undefined;
   const runnerShared = {
     leases: config.leases,
     reporter: config.reporter,
     ...(config.clock === undefined ? {} : { clock: config.clock }),
     ...(config.ids === undefined ? {} : { ids: config.ids }),
     ...(config.intervalMs === undefined ? {} : { intervalMs: config.intervalMs }),
+    ...(playsBothRoles
+      ? {
+          leaseNames: ['event-exchange-publisher', 'event-exchange-subscriber'],
+          holder: (config.ids ?? randomIds).uuid(),
+        }
+      : {}),
   };
+  // The signal is given by one runner only: the subscriber's when there is one.
+  const beatStep = beat === undefined ? [] : [beat.beat];
   const publisherRunner =
     publisher === undefined
       ? undefined
       : createRunner({
           ...runnerShared,
           role: 'publisher',
-          steps: [publisher.deliverPending],
+          steps:
+            subscriber === undefined
+              ? [...beatStep, publisher.deliverPending]
+              : [publisher.deliverPending],
           periodicJobs: [
             {
               name: 'delete-delivered-events',
@@ -205,7 +241,7 @@ export function createEventExchange<Transaction>(
       : createRunner({
           ...runnerShared,
           role: 'subscriber',
-          steps: [subscriber.ensureSubscribed, subscriber.processPending],
+          steps: [...beatStep, subscriber.ensureSubscribed, subscriber.processPending],
         });
   if (publisherRunner !== undefined) publisher?.onRecorded(publisherRunner.wake);
   if (subscriberRunner !== undefined) subscriber?.onReceived(subscriberRunner.wake);
@@ -241,12 +277,15 @@ export function createEventExchange<Transaction>(
       });
     },
     async stop() {
-      await Promise.all([publisherRunner?.stop(), subscriberRunner?.stop()]);
+      // Both passes end before any lease is handed back: they may share them.
+      await Promise.all([publisherRunner?.halt(), subscriberRunner?.halt()]);
+      await Promise.all([publisherRunner?.release(), subscriberRunner?.release()]);
     },
     commandLine: (args) =>
       runCommandLine(args, {
         ...(publisher === undefined ? {} : { publisher }),
         ...(subscriber === undefined ? {} : { subscriber }),
+        ...(beat === undefined ? {} : { availability: beat }),
         ...(config.clock === undefined ? {} : { clock: config.clock }),
       }),
     runners: { publisher: publisherRunner, subscriber: subscriberRunner },

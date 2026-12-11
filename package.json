@@ -23,6 +23,7 @@
   "devDependencies": {
     "@changesets/cli": "^2.29.0",
     "@code-sherpas/event-exchange": "workspace:*",
+    "@code-sherpas/event-exchange-heartbeat": "workspace:*",
     "@code-sherpas/event-exchange-oauth2": "workspace:*",
     "@code-sherpas/event-exchange-postgres": "workspace:*",
     "@types/node": "^24.0.0",

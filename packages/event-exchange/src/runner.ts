@@ -38,12 +38,25 @@ export interface RunnerConfig {
   /** How often it looks for work; it also wakes up when its own instance records or receives. */
   readonly intervalMs?: number;
   readonly leaseMs?: number;
+  /**
+   * The leases a pass needs, all of them: `event-exchange-<role>` when left out. An application
+   * that publishes and subscribes gives both runners both leases and the same `holder`, so its
+   * two runners always run in the same instance — the one that signals its availability.
+   * They are taken in the order given, so two instances never hold one each.
+   */
+  readonly leaseNames?: readonly string[];
+  /** Who holds the leases: a new id when left out. */
+  readonly holder?: string;
 }
 
 export interface Runner {
   start(): void;
   /** Stops after the pass in course, and hands the lease back. */
   stop(): Promise<void>;
+  /** Stops after the pass in course, and keeps the lease: for runners that share one. */
+  halt(): Promise<void>;
+  /** Hands the leases back. */
+  release(): Promise<void>;
   /** Looks for work now, rather than at the next interval. */
   wake(): void;
   /** One pass, for tests and the command line: whether this instance held the lease. */
@@ -56,10 +69,37 @@ const WAKE_DELAY_MS = 20;
 
 export function createRunner(config: RunnerConfig): Runner {
   const clock = config.clock ?? systemClock;
-  const holder = (config.ids ?? randomIds).uuid();
+  const holder = config.holder ?? (config.ids ?? randomIds).uuid();
   const intervalMs = config.intervalMs ?? DEFAULT_INTERVAL_MS;
   const leaseMs = config.leaseMs ?? DEFAULT_LEASE_MS;
   const leaseName = `event-exchange-${config.role}`;
+  const leaseNames = config.leaseNames ?? [leaseName];
+
+  /**
+   * Takes or renews every lease, in order. Missing one means this instance does not run: the
+   * ones it took in this attempt are handed back, so the instance that has the first one can
+   * take the rest.
+   */
+  function acquireAll(now: Date): ResultAsync<boolean, StoreFailure> {
+    const until = new Date(now.getTime() + leaseMs);
+    return leaseNames
+      .reduce<ResultAsync<boolean, StoreFailure>>(
+        (previous, name) =>
+          previous.andThen((held) =>
+            held ? config.leases.acquire(name, holder, until, now) : okAsync(false),
+          ),
+        okAsync(true),
+      )
+      .andThen((held) =>
+        held || leaseNames.length === 1 ? okAsync(held) : releaseAll().map(() => held),
+      );
+  }
+
+  function releaseAll(): ResultAsync<void, StoreFailure> {
+    return ResultAsync.combine(leaseNames.map((name) => config.leases.release(name, holder))).map(
+      () => undefined,
+    );
+  }
   let timer: NodeJS.Timeout | undefined;
   let running = false;
   let inFlight: Promise<unknown> = Promise.resolve();
@@ -105,20 +145,17 @@ export function createRunner(config: RunnerConfig): Runner {
       stillHeld() {
         const now = clock.now();
         if (now.getTime() - renewedAt.getTime() < leaseMs / 3) return okAsync(true);
-        return config.leases
-          .acquire(leaseName, holder, new Date(now.getTime() + leaseMs), now)
-          .map((held) => {
-            if (held) renewedAt = now;
-            return held;
-          });
+        return acquireAll(now).map((held) => {
+          if (held) renewedAt = now;
+          return held;
+        });
       },
     };
   }
 
   function tick(): ResultAsync<boolean, StoreFailure> {
     const now = clock.now();
-    return config.leases
-      .acquire(leaseName, holder, new Date(now.getTime() + leaseMs), now)
+    return acquireAll(now)
       .andThen((held) =>
         held
           ? runSequentially(config.steps, leaseGuard(now))
@@ -174,6 +211,13 @@ export function createRunner(config: RunnerConfig): Runner {
     timer.unref?.();
   }
 
+  async function halt(): Promise<void> {
+    running = false;
+    if (timer !== undefined) clearTimeout(timer);
+    timer = undefined;
+    await inFlight;
+  }
+
   return {
     start() {
       if (running) return;
@@ -181,11 +225,12 @@ export function createRunner(config: RunnerConfig): Runner {
       schedule(0);
     },
     async stop() {
-      running = false;
-      if (timer !== undefined) clearTimeout(timer);
-      timer = undefined;
-      await inFlight;
-      await config.leases.release(leaseName, holder);
+      await halt();
+      await releaseAll();
+    },
+    halt,
+    async release() {
+      await releaseAll();
     },
     wake() {
       if (ticking) wakeRequested = true;

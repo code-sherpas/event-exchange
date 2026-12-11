@@ -109,13 +109,14 @@ Edit it there, never here._
 
 `event-exchange` is the library that implements the standard
 [Application Collaboration](https://github.com/code-sherpas/software-development-standards/blob/main/application-collaboration.md):
-three packages published to npm, `@code-sherpas/event-exchange` (the core),
-`@code-sherpas/event-exchange-postgres` and `@code-sherpas/event-exchange-oauth2`. How to use
+four packages published to npm, `@code-sherpas/event-exchange` (the core),
+`@code-sherpas/event-exchange-postgres`, `@code-sherpas/event-exchange-oauth2` and
+`@code-sherpas/event-exchange-heartbeat`. How to use
 it is in `README.md`; the transition tables and every operation's outcomes are in
 `docs/state-model.md`, and a change to what the library does updates them in the same change.
 
 - **The core knows no provider.** Storage, credentials, caller identification, failure
-  reporting, the clock and the id generator come in through the interfaces in
+  reporting, the availability signal, the clock and the id generator come in through the interfaces in
   `packages/event-exchange/src/ports.ts`.
 - **Every function returns `Result` or `ResultAsync`** from `neverthrow`; the only exceptions
   are the boundaries that cannot (a `Request` handler, Node's listener).

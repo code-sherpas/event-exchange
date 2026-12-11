@@ -6,7 +6,8 @@
     [
       "@code-sherpas/event-exchange",
       "@code-sherpas/event-exchange-postgres",
-      "@code-sherpas/event-exchange-oauth2"
+      "@code-sherpas/event-exchange-oauth2",
+      "@code-sherpas/event-exchange-heartbeat"
     ]
   ],
   "linked": [],
