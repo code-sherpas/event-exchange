@@ -47,6 +47,13 @@ export interface RunnerConfig {
   readonly leaseNames?: readonly string[];
   /** Who holds the leases: a new id when left out. */
   readonly holder?: string;
+  /**
+   * The application's availability signal, given by this runner only while it holds the lease:
+   * at the start of each pass, and each time a long pass checks the lease — before each batch,
+   * page or event — so a pass that lasts longer than a heartbeat's grace, such as a large
+   * initial copy, does not silence it. It decides itself how often it actually signals.
+   */
+  readonly signal?: () => ResultAsync<void, StoreFailure>;
 }
 
 export interface Runner {
@@ -83,13 +90,11 @@ export function createRunner(config: RunnerConfig): Runner {
   function acquireAll(now: Date): ResultAsync<boolean, StoreFailure> {
     const until = new Date(now.getTime() + leaseMs);
     return leaseNames
-      .reduce<ResultAsync<boolean, StoreFailure>>(
-        (previous, name) =>
-          previous.andThen((held) =>
-            held ? config.leases.acquire(name, holder, until, now) : okAsync(false),
-          ),
-        okAsync(true),
-      )
+      .reduce<ResultAsync<boolean, StoreFailure>>(function andTheNextLease(previous, name) {
+        return previous.andThen(function takeItIfStillRunning(held) {
+          return held ? config.leases.acquire(name, holder, until, now) : okAsync(false);
+        });
+      }, okAsync(true))
       .andThen((held) =>
         held || leaseNames.length === 1 ? okAsync(held) : releaseAll().map(() => held),
       );
@@ -144,21 +149,41 @@ export function createRunner(config: RunnerConfig): Runner {
     return {
       stillHeld() {
         const now = clock.now();
-        if (now.getTime() - renewedAt.getTime() < leaseMs / 3) return okAsync(true);
-        return acquireAll(now).map((held) => {
-          if (held) renewedAt = now;
-          return held;
-        });
+        const held =
+          now.getTime() - renewedAt.getTime() < leaseMs / 3
+            ? okAsync<boolean, StoreFailure>(true)
+            : acquireAll(now).map(function renewed(stillOurs) {
+                if (stillOurs) renewedAt = now;
+                return stillOurs;
+              });
+        return held.andThen(signalWhileHeld);
       },
     };
   }
+
+  /**
+   * Signals in the middle of a pass. The store failing there is left to the pass itself, which
+   * meets it at its next step: the lease is still held either way.
+   */
+  function signalWhileHeld(held: boolean): ResultAsync<boolean, StoreFailure> {
+    if (!held || config.signal === undefined) return okAsync(held);
+    return config
+      .signal()
+      .map(() => held)
+      .orElse(function signalNotGiven() {
+        return okAsync(held);
+      });
+  }
+
+  const passSteps: readonly RunnerStep[] =
+    config.signal === undefined ? config.steps : [config.signal, ...config.steps];
 
   function tick(): ResultAsync<boolean, StoreFailure> {
     const now = clock.now();
     return acquireAll(now)
       .andThen((held) =>
         held
-          ? runSequentially(config.steps, leaseGuard(now))
+          ? runSequentially(passSteps, leaseGuard(now))
               .andThen(runPeriodicJobs)
               .map(() => true)
           : okAsync(false),

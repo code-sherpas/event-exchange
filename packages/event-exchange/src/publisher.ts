@@ -843,17 +843,16 @@ function buildPublisher<Transaction>(config: PublisherConfig<Transaction>): Publ
   }
 
   function availability(): ResultAsync<readonly AvailabilitySituation[], StoreFailure> {
-    return store.listSubscriptions().map((subscriptions) => {
+    return store.listSubscriptions().map(function situationsOf(subscriptions) {
       const now = clock.now();
       const subscribers = new Set(subscriptions.map((subscription) => subscription.subscriber));
       // A rejection towards an application that no longer has a subscription can never clear:
       // nothing will call it again.
       const rejections = credentialRejections
         .situations()
-        .filter(
-          (situation) =>
-            situation.kind === 'credentials-rejected' && subscribers.has(situation.towards),
-        );
+        .filter(function stillDeliveredTo(situation) {
+          return situation.kind === 'credentials-rejected' && subscribers.has(situation.towards);
+        });
       return [
         ...subscriptions.flatMap((subscription) => publisherSituations(subscription, now)),
         ...rejections,

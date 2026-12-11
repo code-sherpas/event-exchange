@@ -14,7 +14,9 @@ import {
  * incoming webhook, which Better Stack's free plan does not include: one heartbeat per
  * application, which expects a request every minute.
  *
- * - Nothing needs a person: `GET <url>`. A heartbeat that had an incident open resolves it.
+ * - Nothing needs a person: `GET <url>`. A heartbeat that had an incident open resolves it, as
+ *   Better Stack's documentation implies — not yet confirmed against a real heartbeat
+ *   (2026-12-11): `event-exchange test-alert` against one confirms it.
  * - Something does: `POST <url>/fail`, with what, as text. The heartbeat opens an incident,
  *   or keeps it open.
  * - Nothing arrives within the heartbeat's period and grace: the heartbeat opens an incident
