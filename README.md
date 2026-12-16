@@ -726,7 +726,7 @@ process.exit(exitCode);
 event-exchange status                      every queue: state, pending, the oldest, the last error
 event-exchange resume <subscription-id>    resume a stopped queue; it is retried at once
 event-exchange unsubscribe <subscription-id>
-event-exchange test-alert                  open a test alert, then close it (see «Alerts»)
+event-exchange test-alert                  open a test alert; the running application closes it (see «Alerts»)
 ```
 
 It exits with 0 when the command did what it says; 1 when it was refused, or the database or
