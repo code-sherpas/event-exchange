@@ -13,8 +13,9 @@ import { describeError } from './foreign-errors.js';
  *   status                  every queue: its state, what is pending, the oldest, the last error
  *   resume <subscription>   resumes a stopped queue and retries it at once
  *   unsubscribe <subscription>
- *   test-alert              signals a test situation, then the real availability, so an alert
- *                           opens and closes where the application's alerts arrive
+ *   test-alert              signals a test situation, and only that: an alert opens where the
+ *                           application's alerts arrive, and the running application closes it
+ *                           at its next signal, within a minute
  */
 
 export interface CommandLineOutcome {
@@ -37,7 +38,7 @@ const USAGE = [
   '  status                       the state of every queue',
   '  resume <subscription-id>     resume a stopped queue',
   '  unsubscribe <subscription-id>',
-  '  test-alert                   open a test alert, then close it',
+  '  test-alert                   open a test alert; the running application closes it',
 ].join('\n');
 
 function age(since: Date | undefined, now: Date): string {
