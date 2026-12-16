@@ -1,5 +1,11 @@
 # @code-sherpas/event-exchange
 
+## 0.4.1
+
+### Patch Changes
+
+- f656697: The command line's help for `test-alert` says what it does: it opens a test alert, and the running application closes it at its next signal. It used to say the command closed it itself.
+
 ## 0.4.0
 
 ### Minor Changes

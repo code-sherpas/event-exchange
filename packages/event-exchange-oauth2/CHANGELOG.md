@@ -1,5 +1,7 @@
 # @code-sherpas/event-exchange-oauth2
 
+## 0.4.1
+
 ## 0.4.0
 
 ### Minor Changes

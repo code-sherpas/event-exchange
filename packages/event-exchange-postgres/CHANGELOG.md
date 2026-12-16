@@ -1,5 +1,7 @@
 # @code-sherpas/event-exchange-postgres
 
+## 0.4.1
+
 ## 0.4.0
 
 ### Minor Changes
