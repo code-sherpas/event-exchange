@@ -1,6 +1,6 @@
 /**
  * An application is named as Application Type Names says: `<product>-<type>`, lowercase
- * kebab-case, such as `identity-web-service`.
+ * kebab-case, such as `platform-web-service`.
  */
 const APPLICATION_NAME = /^[a-z0-9]+(-[a-z0-9]+)+$/;
 

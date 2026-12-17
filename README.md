@@ -82,7 +82,7 @@ replays. In production it runs once, before the schema exists.
 
 ## Configuring an application
 
-The examples are two applications: `identity-web-service` publishes the users it owns, and
+The examples are two applications: `platform-web-service` publishes the users it owns, and
 `alexandria-web-application` keeps a copy of them. Each block starts with the file it would be
 and, when it belongs to only one of them, the application. Both use Prisma, with modules of
 their own that the examples import and do not show: `src/prisma.ts` (the `PrismaClient`),
@@ -119,7 +119,7 @@ export const eventExchangeDatabase: PostgresDatabase<Transaction> = {
 ### Publishing
 
 ```ts
-// src/event-exchange/exchange.ts, in identity-web-service
+// src/event-exchange/exchange.ts, in platform-web-service
 import { ResultAsync, type Result } from 'neverthrow';
 import {
   createEventExchange,
@@ -143,7 +143,7 @@ import {
   createHeartbeatSignal,
   type HeartbeatConfigurationError,
 } from '@code-sherpas/event-exchange-heartbeat';
-import { userChangedV1, userDeletedV1 } from '@code-sherpas/identity-web-service-events';
+import { userChangedV1 } from '@code-sherpas/platform-web-service-events';
 import { environment } from '../environment.js';
 import { errorTrackingReporter } from './reporter.js';
 import { prisma } from '../prisma.js';
@@ -174,17 +174,17 @@ function readUsersPage(page: {
   });
 }
 
-export function createIdentityEventExchange(): Result<
+export function createPlatformEventExchange(): Result<
   EventExchange<Transaction>,
   InvalidKey | HeartbeatConfigurationError | ConfigurationError
 > {
   // Where it says, once a minute, whether anything needs a person: see «Alerts».
   return createHeartbeatSignal({ url: environment.EVENT_EXCHANGE_HEARTBEAT_URL }).andThen(
-    (availability) => createIdentityExchangeSignallingTo(availability),
+    (availability) => createPlatformExchangeSignallingTo(availability),
   );
 }
 
-function createIdentityExchangeSignallingTo(
+function createPlatformExchangeSignallingTo(
   availability: AvailabilitySignal,
 ): Result<EventExchange<Transaction>, InvalidKey | ConfigurationError> {
   return createClientCredentialsProvider({
@@ -197,7 +197,7 @@ function createIdentityExchangeSignallingTo(
     encryptionKey: environment.EVENT_EXCHANGE_TOKEN_KEY, // openssl rand -base64 32
   }).andThen((credentials) =>
     createEventExchange<Transaction>({
-      application: 'identity-web-service',
+      application: 'platform-web-service',
       basePath: '/event-exchange',
       callerIdentifier: createJwtCallerIdentifier({
         issuer: environment.AUTH0_ISSUER,
@@ -210,15 +210,11 @@ function createIdentityExchangeSignallingTo(
       availability,
       leases: createPostgresLeaseStore(eventExchangeDatabase.pool),
       publisher: {
-        eventTypes: [
-          { type: 'user.changed.v1', schema: userChangedV1, dump: readUsersPage },
-          // A deletion describes no state of its own: its initial copy is empty.
-          { type: 'user.deleted.v1', schema: userDeletedV1 },
-        ],
+        eventTypes: [{ type: 'user.changed.v1', schema: userChangedV1, dump: readUsersPage }],
         // Who may receive what. Anything else is refused.
-        allowList: { 'alexandria-web-application': ['user.changed.v1', 'user.deleted.v1'] },
+        allowList: { 'alexandria-web-application': ['user.changed.v1'] },
         store: createPostgresPublisherStore(eventExchangeDatabase, {
-          application: 'identity-web-service',
+          application: 'platform-web-service',
         }),
       },
     }),
@@ -236,7 +232,7 @@ export function failToStart(failure: unknown): never {
   throw new Error(`event-exchange cannot start: ${JSON.stringify(failure, readableCause)}`);
 }
 
-export const exchange = createIdentityEventExchange().match((created) => created, failToStart);
+export const exchange = createPlatformEventExchange().match((created) => created, failToStart);
 // `exchange.publisher` is undefined only when the configuration has no `publisher`.
 export const publisher = exchange.publisher ?? failToStart('no publisher is configured');
 ```
@@ -266,12 +262,13 @@ days, a technical bound that keeps the cutoff a valid date, not a business one �
 
 A `dump` reads the current state of every aggregate of its type, a page at a time, ordered by
 a cursor of your choice: `null` asks for the first page, and a `nextCursor` of `null` says
-there are no more.
+there are no more. A type that describes no state of its own, such as a deletion, leaves `dump`
+out: its initial copy is empty.
 
 Each business operation records its events last, in its own transaction:
 
 ```ts
-// src/event-exchange/record-user-changed.ts, in identity-web-service
+// src/event-exchange/record-user-changed.ts, in platform-web-service
 import type { ResultAsync } from 'neverthrow';
 import type { RecordFailure } from '@code-sherpas/event-exchange';
 import type { User } from '../users/user.js';
@@ -321,15 +318,10 @@ import {
   createJwtCallerIdentifier,
   type InvalidKey,
 } from '@code-sherpas/event-exchange-oauth2';
-import {
-  userChangedV1,
-  userDeletedV1,
-  type UserChangedV1,
-  type UserDeletedV1,
-} from '@code-sherpas/identity-web-service-events';
+import { userChangedV1, type UserChangedV1 } from '@code-sherpas/platform-web-service-events';
 import { environment } from '../environment.js';
 import { errorTrackingReporter } from './reporter.js';
-import { forgetPerson, keepPerson, type PeopleFailure } from '../people/people.js';
+import { keepPerson, type PeopleFailure } from '../people/people.js';
 import { eventExchangeDatabase, type Transaction } from './database.js';
 
 function toHandlerFailure(failure: PeopleFailure): HandlerFailure {
@@ -352,15 +344,6 @@ function keepChangedUser(
   }).mapErr(toHandlerFailure);
 }
 
-function forgetDeletedUser(
-  state: ReceivedState<UserDeletedV1>,
-  transaction: Transaction,
-): ResultAsync<void, HandlerFailure> {
-  return forgetPerson(transaction, { id: state.subject, version: state.subjectVersion }).mapErr(
-    toHandlerFailure,
-  );
-}
-
 export function createAlexandriaEventExchange(): Result<
   EventExchange<Transaction>,
   InvalidKey | ConfigurationError
@@ -370,7 +353,7 @@ export function createAlexandriaEventExchange(): Result<
     clientId: environment.EVENT_EXCHANGE_CLIENT_ID,
     clientSecret: environment.EVENT_EXCHANGE_CLIENT_SECRET,
     // Here, to subscribe and to take the initial copy.
-    audiences: { 'identity-web-service': environment.IDENTITY_EVENT_EXCHANGE_AUDIENCE },
+    audiences: { 'platform-web-service': environment.PLATFORM_EVENT_EXCHANGE_AUDIENCE },
     cache: createPostgresAccessTokenCache(eventExchangeDatabase.pool),
     encryptionKey: environment.EVENT_EXCHANGE_TOKEN_KEY,
   }).andThen((credentials) =>
@@ -381,21 +364,18 @@ export function createAlexandriaEventExchange(): Result<
         issuer: environment.AUTH0_ISSUER,
         audience: environment.EVENT_EXCHANGE_AUDIENCE,
         // Here, the publishers that deliver to this application.
-        applications: { [environment.IDENTITY_CLIENT_ID]: 'identity-web-service' },
+        applications: { [environment.PLATFORM_CLIENT_ID]: 'platform-web-service' },
       }),
       credentials,
       reporter: errorTrackingReporter, // see «What is reported»
       leases: createPostgresLeaseStore(eventExchangeDatabase.pool),
       subscriber: {
         baseUrl: environment.EVENT_EXCHANGE_BASE_URL, // https://alexandria.example/event-exchange
-        publishers: { 'identity-web-service': environment.IDENTITY_EVENT_EXCHANGE_URL },
+        publishers: { 'platform-web-service': environment.PLATFORM_EVENT_EXCHANGE_URL },
         subscriptions: [
           {
-            publisher: 'identity-web-service',
-            eventTypes: [
-              handle('user.changed.v1', userChangedV1, keepChangedUser),
-              handle('user.deleted.v1', userDeletedV1, forgetDeletedUser),
-            ],
+            publisher: 'platform-web-service',
+            eventTypes: [handle('user.changed.v1', userChangedV1, keepChangedUser)],
           },
         ],
         store: createPostgresSubscriberStore(eventExchangeDatabase),
@@ -604,7 +584,7 @@ carries `Authorization: Bearer <access token>`, from the caller's `credentials`.
 JSON, and every refusal is
 
 ```json
-{ "error": { "code": "not-authorized", "message": "not authorized to receive: user.deleted.v1" } }
+{ "error": { "code": "not-authorized", "message": "not authorized to receive: user.changed.v1" } }
 ```
 
 On every route, the caller can be refused before anything else: 401 with `missing-credentials`,
@@ -621,7 +601,7 @@ application does not play — a delivery to an application that subscribes to no
 
 ```json
 {
-  "types": ["user.changed.v1", "user.deleted.v1"],
+  "types": ["user.changed.v1"],
   "deliveryUrl": "https://alexandria.example/event-exchange/v1/deliveries"
 }
 ```
@@ -683,7 +663,7 @@ with:
     {
       "specversion": "1.0",
       "id": "b3a7c0de-5d1f-4e2a-8c3b-9f6e1d2a4b5c",
-      "source": "identity-web-service",
+      "source": "platform-web-service",
       "type": "user.changed.v1",
       "subject": "4f0b8a52-3c1e-4c7a-9d55-0e6f2b9f1a10",
       "time": "2026-12-09T10:15:30.123Z",
@@ -767,7 +747,7 @@ class, the code and the stack frames of the error and of every `cause` and every
 stack starts with, `Name: message` and every line the message adds, are dropped by count, and of
 each frame only a function name and a file location that read as such are kept, anything else
 written `<redacted>`. That is the rule for every application that uses the library,
-identity-web-service and alexandria-web-application included:
+platform-web-service and alexandria-web-application included:
 
 ```ts
 // src/event-exchange/reporter.ts

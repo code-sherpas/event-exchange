@@ -8,7 +8,7 @@ import { describe, expect, it } from 'vitest';
  * The README's TypeScript blocks are the files of two applications. Each block's first line
  * names its file and, when it belongs to only one of them, the application:
  *
- *   // src/event-exchange/exchange.ts, in identity-web-service
+ *   // src/event-exchange/exchange.ts, in platform-web-service
  *
  * This test places every block where it says, next to the modules the examples import and do
  * not show (`application/`), and compiles each application against the packages' sources,
@@ -145,7 +145,7 @@ describe('the README', () => {
 
   it('shows a publisher and a subscriber', () => {
     expect(new Set(blocks.flatMap((block) => block.application ?? []))).toEqual(
-      new Set(['identity-web-service', 'alexandria-web-application']),
+      new Set(['platform-web-service', 'alexandria-web-application']),
     );
   });
 
