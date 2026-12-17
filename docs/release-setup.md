@@ -16,7 +16,7 @@ Then, in its settings: allow auto-merge off, merge queue on through the ruleset 
 
 ### The ruleset of `main`
 
-The same as `identity-web-service`'s «Protect main branch»: the merge queue, the one required
+The same as `platform-web-service`'s «Protect main branch»: the merge queue, the one required
 check `quality_checks` from GitHub Actions, every review thread resolved, no deletion, no
 creation and no force-push, with the organization admins as the only bypass.
 

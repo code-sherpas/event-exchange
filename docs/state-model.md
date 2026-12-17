@@ -153,7 +153,7 @@ reaches the application's code and nothing else:
   `AggregateError` gathers, never a message: a stack's first lines (`Name: message`, with
   every line of the message) are dropped by count, and of each frame only a function name and
   a file location that read as such are kept, anything else `<redacted>`. It is
-  the rule for every application's reporter, identity-web-service's and
+  the rule for every application's reporter, platform-web-service's and
   alexandria-web-application's included. When the reporter fails, the failure goes to
   standard error with the class and code of what the reporter threw — never its text, which can
   quote the origin it was handed — and the origin does not. `toNodeListener` used on its own,

@@ -10,8 +10,3 @@ export declare function keepPerson(
   transaction: Prisma.TransactionClient,
   person: { readonly id: string; readonly email: string; readonly version: number },
 ): ResultAsync<void, PeopleFailure>;
-
-export declare function forgetPerson(
-  transaction: Prisma.TransactionClient,
-  person: { readonly id: string; readonly version: number },
-): ResultAsync<void, PeopleFailure>;

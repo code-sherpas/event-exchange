@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the package in the current directory twice, as ES modules and as CommonJS,
-# because its consumers are both: Next.js and Vitest import it, and identity-web-service
+# because its consumers are both: Next.js and Vitest import it, and platform-web-service
 # compiles to CommonJS with `moduleResolution: node`, which reads `main` and `types`
 # rather than `exports`.
 set -euo pipefail
